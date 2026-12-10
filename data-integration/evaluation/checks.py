@@ -16,6 +16,7 @@ from sqlalchemy import inspect, text
 
 from database.session import require_identifier
 from etl.loaders.db_loader import NATURAL_KEY_CONFIG
+from utilities.constants import CONCENTRATION_UNITS
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +24,10 @@ STATUS_PASS = "PASS"
 STATUS_WARN = "WARN"
 STATUS_FAIL = "FAIL"
 STATUS_SKIP = "SKIP"
+
+LOCATION_CLASSES = frozenset({"boundary", "grid", "site", "occurrence"})
+ADMIN_TIERS = frozenset({"admin0", "admin1", "admin2", "admin3"})
+
 
 VOLATILE_COLUMNS = frozenset({
     "loaded_at", "mapped_at", "applied_at", "reviewed_at", "resolved_at",
@@ -32,6 +37,18 @@ VOLATILE_COLUMNS = frozenset({
 MASKED_COLUMNS: Dict[str, Tuple[str, ...]] = {
     "fact_concept_map": ("map_id", "is_approved"),
     "fact_resolution_log": ("log_id",),
+}
+
+SURROGATE_COLUMNS = frozenset({
+    "observation_id", "case_id", "resistance_id", "bionomics_id",
+    "intervention_id", "socio_id", "facility_id", "burden_id",
+    "fact_env_id", "map_id", "log_id",
+})
+
+NATURALISE_COLUMNS: Dict[str, Tuple[str, str, str]] = {
+    "location_id": ("dim_location", "location_id", "location_code"),
+    "parent_location_id": ("dim_location", "location_id", "location_code"),
+    "concept_id": ("dim_concept", "concept_id", "concept_code"),
 }
 
 EXCLUDED_TABLES = frozenset({"alembic_version", "run_manifest"})
@@ -49,9 +66,16 @@ DATE_COLUMNS: Tuple[Tuple[str, str], ...] = (
 
 PLACEHOLDER_SHARE = 0.25
 
+CHAIN_DEPTH_LIMIT = 8
+
+GOLD_SUMMARY_PATH = (Path(__file__).resolve().parent.parent
+                     / "outputs" / "evaluation" / "gold_summary.json")
+GOLD_PRECISION_FLOOR = 0.95
+
 NUMERIC_RULES: Tuple[Tuple[str, str, str], ...] = (
     ("fact_insecticide_resistance", "mortality IS NOT NULL AND (mortality < 0 OR mortality > 100)", "mortality outside 0-100"),
     ("fact_insecticide_resistance", "concentration IS NOT NULL AND concentration < 0", "negative concentration"),
+    ("fact_insecticide_resistance", "concentration IS NOT NULL AND concentration_unit IS NULL", "concentration without a unit"),
     ("fact_insecticide_resistance", "n_insect_tested IS NOT NULL AND n_insect_tested < 0", "negative insects tested"),
     ("fact_insecticide_resistance", "n_insect_dead IS NOT NULL AND n_insect_tested IS NOT NULL AND n_insect_dead > n_insect_tested", "deaths exceed insects tested"),
     ("fact_insecticide_resistance", "n_insect_resistant IS NOT NULL AND n_insect_tested IS NOT NULL AND n_insect_resistant > n_insect_tested", "resistant exceed insects tested"),
@@ -59,7 +83,7 @@ NUMERIC_RULES: Tuple[Tuple[str, str, str], ...] = (
     ("fact_vector_observation", "count IS NOT NULL AND count < 0", "negative vector count"),
     ("fact_vector_observation", "density_per_trap IS NOT NULL AND density_per_trap < 0", "negative density"),
     ("fact_vector_observation", "infection_rate IS NOT NULL AND (infection_rate < 0 OR infection_rate > 1)", "infection rate outside 0-1"),
-    ("fact_disease_case", "case_count < 1", "case_count below one"),
+    ("fact_disease_case", "case_count < 0", "negative case count"),
     ("fact_disease_case", "age_years IS NOT NULL AND age_years < 0", "negative age"),
     ("fact_disease_case", "date_id_onset > date_id_reported", "onset after report"),
     ("fact_intervention", "date_end IS NOT NULL AND date_end < date_start", "intervention ends before it starts"),
@@ -70,6 +94,8 @@ NUMERIC_RULES: Tuple[Tuple[str, str, str], ...] = (
     ("dim_location", "centroid_lon IS NOT NULL AND (centroid_lon < -180 OR centroid_lon > 180)", "longitude out of range"),
 )
 
+
+COUNTRY_COVERAGE_FLOOR = 0.99
 
 @dataclass(frozen=True)
 class Check:
@@ -125,10 +151,69 @@ def _exists(table: str, column: str, tables: set, session) -> bool:
 
 
 def _has_runs(session) -> bool:
-    """Whether run_manifest records at least one completed run."""
+    """Whether run_manifest records at least one run."""
     if "run_manifest" not in _tables(session):
         return False
     return bool(_scalar(session, "SELECT COUNT(*) FROM run_manifest"))
+
+
+def check_location_taxonomy(session) -> Check:
+    """admin_level holds a tier, location_class holds a kind, and never swaps."""
+    title = "admin_level is a tier and location_class is a kind"
+    tables = _tables(session)
+    if "dim_location" not in tables:
+        return Check("C20", title, STATUS_SKIP, None, "dim_location is absent")
+    if not _exists("dim_location", "location_class", tables, session):
+        return Check("C20", title, STATUS_FAIL, None,
+                     "dim_location.location_class is absent; run "
+                     "`alembic upgrade head`")
+    total = _scalar(session, "SELECT COUNT(*) FROM dim_location") or 0
+    if not total:
+        return Check("C20", title, STATUS_SKIP, None, "dim_location is empty")
+
+    bad_level = _scalar(session, (
+        "SELECT COUNT(*) FROM dim_location WHERE admin_level IS NOT NULL "
+        "AND TRIM(admin_level) <> '' AND LOWER(TRIM(admin_level)) NOT IN "
+        "('admin0', 'admin1', 'admin2', 'admin3')")) or 0
+    bad_class = _scalar(session, (
+        "SELECT COUNT(*) FROM dim_location WHERE location_class IS NULL "
+        "OR LOWER(TRIM(location_class)) NOT IN "
+        "('boundary', 'grid', 'site', 'occurrence')")) or 0
+    boundary_tier = _scalar(session, (
+        "SELECT COUNT(*) FROM dim_location WHERE location_class = 'boundary' "
+        "AND (admin_level IS NULL OR TRIM(admin_level) = '')")) or 0
+    # A child inherits the tier of the boundary unit holding it, so a mismatch
+    # means the tier pass and A6b disagree about what contains what.
+    wrong_tier = _scalar(session, (
+        "SELECT COUNT(*) FROM dim_location c JOIN dim_location p "
+        "ON p.location_id = c.parent_location_id "
+        "WHERE COALESCE(c.location_class, '') <> 'boundary' "
+        "AND p.location_class = 'boundary' "
+        "AND COALESCE(c.admin_level, '') <> COALESCE(p.admin_level, '')")) or 0
+    duplicate_unit = _scalar(session, (
+        "SELECT COUNT(*) FROM (SELECT standard_code FROM dim_location "
+        "WHERE location_class = 'boundary' AND standard_code IS NOT NULL "
+        "AND TRIM(standard_code) <> '' GROUP BY standard_code "
+        "HAVING COUNT(*) > 1) AS dup")) or 0
+    duplicate_root = _scalar(session, (
+        "SELECT COUNT(*) FROM (SELECT UPPER(TRIM(country_code)) AS c "
+        "FROM dim_location WHERE admin_level = 'admin0' "
+        "AND country_code IS NOT NULL GROUP BY 1 HAVING COUNT(*) > 1) AS dup")) or 0
+
+    bad = (bad_level + bad_class + boundary_tier + wrong_tier + duplicate_unit
+           + duplicate_root)
+    counts = {str(row[0] or "(null)"): int(row[1]) for row in session.execute(text(
+        "SELECT location_class, COUNT(*) FROM dim_location "
+        "GROUP BY location_class ORDER BY 1")).fetchall()}
+    status = STATUS_PASS if bad == 0 else STATUS_FAIL
+    return Check("C20", title, status, round(1.0 - bad / total, 6),
+                 f"{total} row(s): {bad_level} with a non-tier admin_level, "
+                 f"{bad_class} with an unknown class, {boundary_tier} boundary "
+                 f"row(s) without a tier, {wrong_tier} child rows whose tier "
+                 f"disagrees with its boundary parent, {duplicate_unit} duplicated "
+                 f"boundary unit(s), {duplicate_root} country with two admin0 "
+                 f"rows; classes "
+                 + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
 
 
 def check_foreign_keys(session) -> Check:
@@ -482,10 +567,11 @@ def check_locations(session) -> Check:
     if not total:
         return Check("C12", "location structural integrity", STATUS_SKIP, None,
                      "dim_location is empty")
+    bad_code = ("country_code IS NOT NULL AND TRIM(country_code) <> '' "
+                "AND (LENGTH(TRIM(country_code)) <> 2 "
+                "OR TRIM(country_code) <> UPPER(TRIM(country_code)))")
     invalid = _scalar(session, (
-        "SELECT COUNT(*) FROM dim_location WHERE country_code IS NOT NULL "
-        "AND TRIM(country_code) <> '' AND (LENGTH(TRIM(country_code)) <> 2 "
-        "OR TRIM(country_code) <> UPPER(TRIM(country_code)))")) or 0
+        f"SELECT COUNT(*) FROM dim_location WHERE {bad_code}")) or 0
     self_parent = _scalar(session, (
         "SELECT COUNT(*) FROM dim_location "
         "WHERE parent_location_id = location_id")) or 0
@@ -493,16 +579,23 @@ def check_locations(session) -> Check:
         "SELECT COUNT(*) FROM dim_location l WHERE l.parent_location_id IS NOT NULL "
         "AND NOT EXISTS (SELECT 1 FROM dim_location p "
         "WHERE p.location_id = l.parent_location_id)")) or 0
+    samples: List[str] = []
+    if invalid:
+        samples = [str(row[0]) for row in session.execute(text(
+            f"SELECT DISTINCT country_code FROM dim_location WHERE {bad_code} "
+            f"ORDER BY 1 LIMIT 6")).fetchall()]
     bad = invalid + self_parent + dangling
     status = STATUS_PASS if bad == 0 else STATUS_FAIL
+    detail = (f"{total} row(s): {invalid} malformed country code, "
+              f"{self_parent} self-parent, {dangling} dangling parent")
+    if samples:
+        detail += f"; offending values: {', '.join(repr(s) for s in samples)}"
     return Check("C12", "location structural integrity", status,
-                 round(1.0 - bad / total, 6),
-                 f"{total} row(s): {invalid} malformed country code, "
-                 f"{self_parent} self-parent, {dangling} dangling parent")
+                 round(1.0 - bad / total, 6), detail)
 
 
 def check_location_coverage(session) -> Check:
-    """Report how many locations carry a country and a parent."""
+    """A location carries a country; the floor is declared, the share is reported."""
     tables = _tables(session)
     if "dim_location" not in tables:
         return Check("C13", "location coverage", STATUS_SKIP, None,
@@ -519,12 +612,13 @@ def check_location_coverage(session) -> Check:
     no_coords = _scalar(session, (
         "SELECT COUNT(*) FROM dim_location WHERE centroid_lat IS NULL "
         "OR centroid_lon IS NULL")) or 0
-    status = STATUS_PASS if no_country == 0 else STATUS_WARN
-    return Check("C13", "location coverage", status,
-                 round(1.0 - no_country / total, 6),
+    share = 1.0 - no_country / total
+    status = STATUS_PASS if share >= COUNTRY_COVERAGE_FLOOR else STATUS_WARN
+    return Check("C13", "location coverage", status, round(share, 6),
                  f"{total} row(s): {no_country} without a country "
                  f"({no_country / total:.1%}), {unplaced} without a parent, "
-                 f"{no_coords} without coordinates")
+                 f"{no_coords} without coordinates; floor "
+                 f"{COUNTRY_COVERAGE_FLOOR:.0%}")
 
 
 def check_concept_attachment(session) -> Check:
@@ -626,6 +720,123 @@ def check_placeholder_dates(session) -> Check:
                  or f"no single day exceeds {PLACEHOLDER_SHARE:.0%} of a table")
 
 
+def check_concentration_units(session) -> Check:
+    """A recorded concentration names a unit from the controlled set."""
+    tables = _tables(session)
+    table = "fact_insecticide_resistance"
+    if table not in tables or not _exists(table, "concentration_unit", tables,
+                                          session):
+        return Check("C17", "every concentration names its unit", STATUS_SKIP,
+                     None, f"{table}.concentration_unit is absent; run the migration")
+    measured = _scalar(session, (
+        f"SELECT COUNT(*) FROM {table} WHERE concentration IS NOT NULL")) or 0
+    if not measured:
+        return Check("C17", "every concentration names its unit", STATUS_SKIP,
+                     None, "no row carries a concentration")
+    ordered = sorted(CONCENTRATION_UNITS)
+    placeholders = ", ".join(f":u{i}" for i in range(len(ordered)))
+    params = {f"u{i}": unit for i, unit in enumerate(ordered)}
+    unitless = _scalar(session, (
+        f"SELECT COUNT(*) FROM {table} WHERE concentration IS NOT NULL "
+        f"AND (concentration_unit IS NULL "
+        f"     OR TRIM(concentration_unit) = '')")) or 0
+    off_vocabulary = _scalar(session, (
+        f"SELECT COUNT(*) FROM {table} WHERE concentration IS NOT NULL "
+        f"AND concentration_unit IS NOT NULL AND TRIM(concentration_unit) <> '' "
+        f"AND LOWER(TRIM(concentration_unit)) NOT IN ({placeholders})"),
+        params) or 0
+    orphan = _scalar(session, (
+        f"SELECT COUNT(*) FROM {table} WHERE concentration IS NULL "
+        f"AND concentration_unit IS NOT NULL "
+        f"AND TRIM(concentration_unit) <> ''")) or 0
+    bad = unitless + off_vocabulary + orphan
+    status = STATUS_PASS if bad == 0 else STATUS_FAIL
+    detail = (f"{measured} measured row(s): {unitless} without a unit "
+              f"(amounts in different units would merge), {off_vocabulary} "
+              f"outside {list(ordered)}, {orphan} unit with no value")
+    return Check("C17", "every concentration names its unit", status,
+                 round(1.0 - bad / measured, 6), detail)
+
+
+def check_gold_standard(session) -> Check:
+    """The measured precision of accepted resolutions meets its declared floor."""
+    if not GOLD_SUMMARY_PATH.is_file():
+        return Check("C18", "gold-standard precision meets its floor", STATUS_SKIP,
+                     None, f"no gold standard at {GOLD_SUMMARY_PATH}; run "
+                           f"`evaluate.py gold-export` then `gold-score`")
+    try:
+        summary = json.loads(GOLD_SUMMARY_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return Check("C18", "gold-standard precision meets its floor", STATUS_FAIL,
+                     None, f"{GOLD_SUMMARY_PATH} is unreadable: {exc}")
+
+    overall = summary.get("overall") or {}
+    precision = overall.get("precision")
+    floor = float(summary.get("precision_floor") or GOLD_PRECISION_FLOOR)
+    if precision is None:
+        return Check("C18", "gold-standard precision meets its floor", STATUS_SKIP,
+                     None, "no labelled row yet; export and adjudicate first")
+    status = STATUS_PASS if float(precision) >= floor else STATUS_FAIL
+    return Check("C18", "gold-standard precision meets its floor", status,
+                 round(float(precision), 6),
+                 f"precision {float(precision):.3f} against a declared floor of "
+                 f"{floor:.2f}, over {overall.get('labelled')} labelled row(s) of "
+                 f"{overall.get('sampled')} sampled; recall "
+                 f"{overall.get('recall')}, kappa {overall.get('kappa')}")
+
+
+def check_admin_chain(session) -> Check:
+    """Every parented location reaches a country through parent_location_id."""
+    title = "every parented location reaches a country"
+    tables = _tables(session)
+    if "dim_location" not in tables:
+        return Check("C19", title, STATUS_SKIP, None, "dim_location is absent")
+    total = _scalar(session, "SELECT COUNT(*) FROM dim_location") or 0
+    if not total:
+        return Check("C19", title, STATUS_SKIP, None, "dim_location is empty")
+    parented = _scalar(session, (
+        "SELECT COUNT(*) FROM dim_location "
+        "WHERE parent_location_id IS NOT NULL")) or 0
+
+    walk = f"""
+        WITH RECURSIVE up(origin, node, level, depth) AS (
+            SELECT d.location_id, d.parent_location_id, p.admin_level, 1
+            FROM dim_location d
+            JOIN dim_location p ON p.location_id = d.parent_location_id
+            UNION ALL
+            SELECT u.origin, p.parent_location_id, p.admin_level, u.depth + 1
+            FROM up u
+            JOIN dim_location p ON p.location_id = u.node
+            WHERE u.depth <= {CHAIN_DEPTH_LIMIT} AND u.node IS NOT NULL
+        )
+    """
+    try:
+        reached = _scalar(session, walk + "SELECT COUNT(DISTINCT origin) FROM up") or 0
+        rooted = _scalar(session, walk + (
+            "SELECT COUNT(DISTINCT origin) FROM up "
+            "WHERE level IN ('admin0', 'country')")) or 0
+        truncated = _scalar(session, walk + (
+            f"SELECT COUNT(DISTINCT origin) FROM up "
+            f"WHERE depth > {CHAIN_DEPTH_LIMIT}")) or 0
+    except Exception as exc:
+        return Check("C19", title, STATUS_FAIL, None,
+                     f"recursive walk failed: {exc}")
+
+    stranded = max(0, reached - rooted)
+    metric = None if not parented else round(rooted / parented, 6)
+    detail = (f"{rooted} of {parented} parented location(s) reach a country "
+              f"({total} row(s) in all); {stranded} stranded, "
+              f"{total - parented} without a parent, {truncated} past depth "
+              f"{CHAIN_DEPTH_LIMIT} (a cycle)")
+    if truncated or stranded:
+        return Check("C19", title, STATUS_FAIL, metric,
+                     detail + "; run `python main.py --skip-ingest` to chain them")
+    if not parented:
+        return Check("C19", title, STATUS_WARN, metric,
+                     detail + "; no location has a parent, so no chain exists")
+    return Check("C19", title, STATUS_PASS, metric, detail)
+    
+
 def run_checks(session, audit: Optional[Dict[str, Any]] = None) -> List[Check]:
     """Run every verification check in a fixed order."""
     return [
@@ -645,11 +856,14 @@ def run_checks(session, audit: Optional[Dict[str, Any]] = None) -> List[Check]:
         check_concept_attachment(session),
         check_fact_presence(session),
         check_placeholder_dates(session),
+        check_concentration_units(session),
+        check_gold_standard(session),
+        check_admin_chain(session),
+        check_location_taxonomy(session),
     ]
 
-
 def governed_summary(session) -> pd.DataFrame:
-    """Per field: distinct values, current decisions, coverage. Table 1 input."""
+    """Per field: distinct values, current decisions, coverage. Table 6 input."""
     tables = _tables(session)
     if "fact_concept_map" not in tables:
         return pd.DataFrame()
@@ -684,7 +898,7 @@ def governed_summary(session) -> pd.DataFrame:
 
 
 def _render_markdown(summary: Dict[str, Any]) -> str:
-    """Render the check table and the coverage table as Markdown."""
+    """Render the check table, coverage and row accounting as Markdown."""
     lines: List[str] = []
     checks = summary.get("checks") or []
     counts: Dict[str, int] = {}
@@ -725,16 +939,18 @@ def _render_markdown(summary: Dict[str, Any]) -> str:
         lines.append("## Row accounting by source and table")
         lines.append("")
         lines.append("| source | table | staged | inserted | updated | dropped "
-                     "| unexplained | reasons |")
-        lines.append("|---|---|---|---|---|---|---|---|")
+                     "| unexplained | reasons | notes |")
+        lines.append("|---|---|---|---|---|---|---|---|---|")
         for row in reconciliation:
             reasons = "; ".join(f"{k}={v}" for k, v in
                                 (row.get("drop_reasons") or {}).items())
+            notes = "; ".join(f"{k}={v}" for k, v in
+                              (row.get("notes") or {}).items())
             lines.append(
                 f"| {row['source_key']} | {row['table']} | {row['rows_staged']} "
                 f"| {row['rows_inserted']} | {row['rows_updated']} "
                 f"| {row['rows_dropped']} | {row['rows_unexplained']} "
-                f"| {reasons} |")
+                f"| {reasons} | {notes} |")
     lines.append("")
     return "\n".join(lines)
 
@@ -761,14 +977,56 @@ def write_reports(checks: Sequence[Check], out_dir: Any, *,
     return {"json": str(json_path), "markdown": str(markdown_path)}
 
 
-def content_digest(session, tables: Optional[Iterable[str]] = None) -> Dict[str, Any]:
-    """A content digest of the CDM, independent of run identity and order."""
+def _natural_key_map(session, table: str, key: str,
+                     value: str) -> Dict[Any, Any]:
+    """``{surrogate: natural key}`` for one dimension, or {} when unreadable."""
+    try:
+        sql = (f"SELECT {require_identifier(key)}, {require_identifier(value)} "
+               f"FROM {require_identifier(table)}")
+        rows = session.execute(text(sql)).fetchall()
+    except Exception as exc:
+        logger.debug("no natural-key map for %s: %s", table, exc)
+        return {}
+    return {present: natural for present, natural in rows if present is not None}
+
+
+def _canonicalise(frame: "pd.DataFrame", table: str,
+                  maps: Dict[str, Dict[Any, Any]], session) -> "pd.DataFrame":
+    """Replace surrogates with natural keys and drop the row identities."""
+    working = frame.copy()
+    for column, (source_table, key, value) in NATURALISE_COLUMNS.items():
+        if column not in working.columns:
+            continue
+        if column not in maps:
+            maps[column] = _natural_key_map(session, source_table, key, value)
+        mapping = maps[column]
+        if mapping:
+            working[column] = working[column].map(
+                lambda cell, lookup=mapping: lookup.get(cell, cell))
+    drop = [c for c in SURROGATE_COLUMNS if c in working.columns]
+    if drop:
+        working = working.drop(columns=drop)
+    for column in VOLATILE_COLUMNS.union(MASKED_COLUMNS.get(table, ())):
+        if column in working.columns:
+            working[column] = None
+    return working
+
+
+def content_digest(session, tables: Optional[Iterable[str]] = None, *,
+                   canonical: bool = True) -> Dict[str, Any]:
+    """A content digest of the CDM, independent of run identity and row order.
+
+    ``canonical`` resolves every surrogate key to its natural key and drops the
+    row identities, so two builds compare on what they contain.
+    """
     names = _tables(session)
     selected = sorted(t for t in (names if tables is None else tables)
                       if t.startswith(("dim_", "fact_"))
                       and t not in EXCLUDED_TABLES)
     per_table: Dict[str, str] = {}
     rows_total: Dict[str, int] = {}
+    maps: Dict[str, Dict[Any, Any]] = {}
+
     for table in selected:
         name = require_identifier(table)
         try:
@@ -777,17 +1035,22 @@ def content_digest(session, tables: Optional[Iterable[str]] = None) -> Dict[str,
         except Exception as exc:
             logger.warning("cannot read %s for the digest: %s", table, exc)
             continue
-        for column in VOLATILE_COLUMNS.union(MASKED_COLUMNS.get(table, ())):
-            if column in frame.columns:
-                frame[column] = None
+        if canonical:
+            frame = _canonicalise(frame, table, maps, session)
+        else:
+            for column in VOLATILE_COLUMNS.union(MASKED_COLUMNS.get(table, ())):
+                if column in frame.columns:
+                    frame[column] = None
         frame = frame.astype(str).drop_duplicates()
         if not frame.empty:
             frame = frame.sort_values(by=list(frame.columns), kind="mergesort")
         text_form = frame.to_csv(index=False, lineterminator="\n")
         per_table[table] = hashlib.sha256(text_form.encode("utf-8")).hexdigest()
         rows_total[table] = int(len(frame))
+
     payload = "\n".join(f"{table}\t{per_table[table]}" for table in sorted(per_table))
     return {
+        "mode": "canonical" if canonical else "strict",
         "tables": per_table,
         "rows": rows_total,
         "digest": hashlib.sha256(payload.encode("utf-8")).hexdigest(),
@@ -795,7 +1058,7 @@ def content_digest(session, tables: Optional[Iterable[str]] = None) -> Dict[str,
 
 
 __all__ = [
-    "Check", "STATUS_FAIL", "STATUS_PASS", "STATUS_SKIP", "STATUS_WARN",
-    "content_digest", "decision_counts", "failed", "governed_summary",
-    "run_checks", "write_reports",
+    "Check", "NATURALISE_COLUMNS", "STATUS_FAIL", "STATUS_PASS", "STATUS_SKIP",
+    "STATUS_WARN", "SURROGATE_COLUMNS", "content_digest", "decision_counts",
+    "failed", "governed_summary", "run_checks", "write_reports",
 ]

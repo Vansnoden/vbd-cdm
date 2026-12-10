@@ -48,7 +48,11 @@ COUNTRY_NAME_TO_ISO = {
     'Rwanda': 'RW', 'São Tomé and Príncipe': 'ST', 'Senegal': 'SN',
     'Seychelles': 'SC', 'Sierra Leone': 'SL', 'Somalia': 'SO',
     'South Sudan': 'SS', 'Sudan': 'SD', 'Togo': 'TG', 'Tunisia': 'TN',
-    'Zambia': 'ZM', 'Zimbabwe': 'ZW'
+    'Zambia': 'ZM', 'Zimbabwe': 'ZW',
+    'Democratic Republic of the Congo': 'CD',
+    'Congo, Dem. Rep.': 'CD',
+    'Tanzania': 'TZ',
+    'Viet Nam': 'VN',
 }
 
 COUNTRY_ALIASES: Dict[str, str] = {
@@ -68,6 +72,12 @@ COUNTRY_ALIASES: Dict[str, str] = {
     "LIBYA STATE OF": "LY",
     "CONGO REPUBLIC OF": "CG",
     "CONGO BRAZZAVILLE": "CG",
+    "DEMOCRATIC REPUBLIC OF THE CONGO": "CD",
+    "CONGO DEMOCRATIC REPUBLIC OF": "CD",
+    "CONGO THE DEMOCRATIC REPUBLIC OF THE": "CD",
+    "DEMOCRATIC REPUBLIC OF CONGO": "CD",
+    "DR CONGO": "CD",
+    "ZAIRE": "CD",
 }
 
 _ISO3_TO_ISO2: Dict[str, str] = {iso3: iso2 for iso2, iso3 in ISO_COUNTRY_CODES.items()}

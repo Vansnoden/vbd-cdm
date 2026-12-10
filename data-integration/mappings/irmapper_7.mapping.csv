@@ -1,7 +1,6 @@
 source_column,target_table,target_column,transform,transform_params,required,default_value,static_value,source_data_type
 
 Country,dim_location,country_name,none,,False,,,
-Country,dim_location,country_code,none,,False,,,
 "Site name",dim_location,name,concat,"{""columns"": [""Country"", ""Site name"", ""Latitude"", ""Longitude""], ""separator"": ""/""}",True,,,
 Latitude,dim_location,centroid_lat,cast,"{""type"": ""float""}",False,,,
 Longitude,dim_location,centroid_lon,cast,"{""type"": ""float""}",False,,,

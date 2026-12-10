@@ -48,6 +48,7 @@ KNOWN_TRANSFORMS: frozenset[str] = frozenset(
         "derive_category",
         "concat",
         "resolve",
+        "unit_from_columns",
     }
 )
 
@@ -152,7 +153,8 @@ class ColumnSpec(BaseModel):
 
         if self.source_column is None and self.static_value is None:
             transform_name = self.transform_name
-            if transform_name not in ("format_date", "coalesce", "concat", "derive_category"):
+            if transform_name not in ("format_date", "coalesce", "concat",
+                                      "derive_category", "unit_from_columns"):
                 raise ValueError(
                     f"{self.target_field}: needs a `source_column` or a "
                     f"`static_value` (transform {transform_name!r} does not "

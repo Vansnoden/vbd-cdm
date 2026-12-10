@@ -116,7 +116,7 @@ class DimTime(Base):
 
 
 class DimLocation(Base):
-    """Location hierarchy (country, region, district, site)"""
+    """Location hierarchy: administrative units, grid cells and sampling places."""
     __tablename__ = "dim_location"
 
     location_id = Column(Integer, primary_key=True, autoincrement=True)
@@ -126,7 +126,10 @@ class DimLocation(Base):
     centroid_lon = Column(Float)
     country_code = Column(String(10))
     country_name = Column(String(100))
+    # The administrative tier this row resolved to: admin0..admin3, else NULL.
     admin_level = Column(String(100))
+    # What the row is: boundary, grid, site or occurrence. Never a tier.
+    location_class = Column(String(20), default="site")
     standard_code = Column(String(100))
     concept_id    = Column(Integer, ForeignKey("dim_concept.concept_id"))
     parent_location_id = Column(
@@ -137,6 +140,7 @@ class DimLocation(Base):
     __table_args__ = (
         Index("idx_dim_location_parent", "parent_location_id"),
         Index("idx_dim_location_admin", "admin_level"),
+        Index("idx_dim_location_class", "location_class"),
         Index("idx_dim_location_origin", "origin"),
     )
 
@@ -365,6 +369,9 @@ class FactInsecticideResistance(Base):
     )
     source_code = Column(String(100), ForeignKey("dim_source.source_code"), nullable=False)
     concentration = Column(Float)
+    # A concentration without its unit is not a measurement: 0.05 % and 0.05 ug
+    # are different assays, so the unit is part of the natural key.
+    concentration_unit = Column(String(20))
     exposure_time = Column(Integer)
     n_insect_tested = Column(Integer)
     n_insect_susceptible = Column(Integer)
@@ -391,10 +398,9 @@ class FactInsecticideResistance(Base):
         UniqueConstraint(
             "location_id", "date_id", "vector_code", "insecticide_code",
             "test_type_code", "source_code", "concentration",
+            "concentration_unit",
             name="uq_fact_ir_natural",
         ),
-        # A NULL concentration is its own key; a unique constraint cannot say so
-        # because both backends treat NULLs as distinct.
         Index(
             "uq_fact_ir_null_concentration",
             "location_id", "date_id", "vector_code", "insecticide_code",
@@ -408,7 +414,7 @@ class FactInsecticideResistance(Base):
         Index("idx_fact_resistance_date", "date_id"),
         Index("idx_fact_resistance_vector", "vector_code"),
     )
-
+        
 
 class FactBionomics(Base):
     __tablename__ = "fact_bionomics"

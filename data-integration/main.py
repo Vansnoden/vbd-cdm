@@ -264,6 +264,31 @@ FACT_TABLES = [
     "fact_disease_burden", "fact_environment",
 ]
 
+BURDEN_POLICY_KEYS = {
+    "enabled": "burden_enabled",
+    "grain": "burden_grain",
+    "prefer": "burden_prefer",
+    "rate_scale": "burden_rate_scale",
+    "national_allocation": "burden_national_allocation",
+    "force": "burden_force",
+}
+
+
+def _burden_overrides(core_cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """``core.burden_expansion`` mapped onto ``run_consolidation``'s keywords."""
+    block = (core_cfg or {}).get("burden_expansion") or {}
+    if not isinstance(block, dict):
+        logger.warning("core.burden_expansion must be a mapping, got %r; the "
+                       "parameter pack's policy applies", type(block).__name__)
+        return {}
+    unknown = sorted(set(block) - set(BURDEN_POLICY_KEYS))
+    if unknown:
+        logger.warning("core.burden_expansion has key(s) this version does not "
+                       "use: %s; allowed: %s", ", ".join(unknown),
+                       ", ".join(sorted(BURDEN_POLICY_KEYS)))
+    return {target: block[key] for key, target in BURDEN_POLICY_KEYS.items()
+            if key in block and block[key] is not None}
+
 
 def _transformer_for(source_config: Dict[str, Any], context: RunContext,
                      mapping_path: Optional[str]) -> MappingTransformer:
@@ -424,15 +449,21 @@ def run_ingestion_for_source(source_config: Dict[str, Any],
                              source_key: str = "") -> bool:
     """Run the complete ETL pipeline for one source."""
     source_name = source_config.get("source_name", "unknown")
+    file_count = 0
     logger.info("===== Processing source: %s =====", source_name)
+    if ledger is not None:
+        ledger.source_start(source_key)
     if dry_run:
         logger.info("  dry run: source %r read and transformed, nothing written",
                     source_name)
     try:
         file_paths = get_file_paths(source_config)
         if not file_paths:
+            if ledger is not None:
+                ledger.source_finish(source_key, ok=False, files=0)
             logger.warning("No files to process for %s", source_name)
             return False
+        file_count = len(file_paths)
 
         mapping_path = get_mapping_path(source_config)
         if not mapping_path and not source_config.get("columns"):
@@ -496,34 +527,56 @@ def run_ingestion_for_source(source_config: Dict[str, Any],
         finally:
             transformers.close()
 
+        if ledger is not None:
+            ledger.source_finish(source_key, ok=True, files=file_count)
         logger.info("Source %r completed: %d dimension row(s), %d fact row(s)%s",
                     source_name, dim_rows, fact_rows,
                     " (dry run, not written)" if dry_run else "")
         return True
     except Exception as exc:
+        if ledger is not None:
+            ledger.source_finish(source_key, ok=False, files=file_count)
         logger.error("Failed to process source %r: %s", source_name, exc,
                      exc_info=True)
         return False
+        
+
+        logger.warning("core.burden_expansion must be a mapping, got %r; the "
+                       "parameter pack's policy applies", type(block).__name__)
+        return {}
+    unknown = sorted(set(block) - set(BURDEN_POLICY_KEYS))
+    if unknown:
+        logger.warning("core.burden_expansion has key(s) this version does not "
+                       "use: %s; allowed: %s", ", ".join(unknown),
+                       ", ".join(sorted(BURDEN_POLICY_KEYS)))
+    return {target: block[key] for key, target in BURDEN_POLICY_KEYS.items()
+            if key in block and block[key] is not None}
 
 
 def run_consolidation_step(core_cfg: Dict[str, Any],
                            context: RunContext,
                            dry_run: bool = False) -> Dict[str, Any]:
-    """Run the full consolidation step for this run."""
+    """Run the full consolidation step, with the burden policy from the config."""
     logger.info("=" * 60)
     logger.info("RUNNING DATA CONSOLIDATION%s", " (dry run)" if dry_run else "")
     logger.info("=" * 60)
 
+    overrides = _burden_overrides(core_cfg)
+    if overrides:
+        logger.info("  burden policy from core.burden_expansion: %s",
+                    ", ".join(f"{key}={value!r}"
+                              for key, value in sorted(overrides.items())))
+
     result = run_consolidation(
         core_cfg, registry=context.registry, run_id=context.run_id, close=True,
-        dry_run=dry_run)
+        dry_run=dry_run, **overrides)
 
     if isinstance(result, dict) and result.get("error"):
         logger.error("Consolidation failed; summary generation is skipped.")
     else:
         _log_consolidation_summary(result)
     return result
-
+    
 
 def _log_consolidation_summary(results: Dict[str, Any]) -> None:
     """Emit a human-readable summary of a ``consolidate_all()`` result dict."""

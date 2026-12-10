@@ -1,4 +1,4 @@
-location_code,year,indicator_code,indicator_value
-loc-1,2020,SP.POP.TOTL,54000000
-loc-1,2021,SP.POP.TOTL,55000000
-loc-2,2020,SP.POP.TOTL,1200000
+Country Name,Country Code,Indicator Name,Indicator Code,Year,Value
+Kenya,KEN,Population total,SP.POP.TOTL,2020,51985780
+Kenya,KEN,GDP per capita,NY.GDP.PCAP.CD,2020,1838.2
+Kenya,KEN,Population total,SP.POP.TOTL,2021,53005614

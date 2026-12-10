@@ -1,7 +1,6 @@
 source_column,target_table,target_column,transform,transform_params,required,default_value,static_value,source_data_type
 
 Country,dim_location,country_name,none,,True,,,
-Country,dim_location,country_code,none,,False,,,
 "Site name",dim_location,name,concat,"{""columns"": [""Country"", ""Site name""], ""separator"": ""/""}",True,,,
 Latitude,dim_location,centroid_lat,cast,"{""type"": ""float""}",False,,,
 Longitude,dim_location,centroid_lon,cast,"{""type"": ""float""}",False,,,
@@ -46,6 +45,7 @@ Species,dim_vector,vector_code,none,,True,,,
 ,fact_insecticide_resistance,vector_code,map,"{""ref"": ""dim_vector.vector_code"", ""columns"": [""Species""], ""separator"": """"}",True,,,
 ,fact_insecticide_resistance,date_id,format_date,"{""columns"": [""Start year"", ""Start month""], ""day_default"": 1}",False,,,
 "Concentration (%)",fact_insecticide_resistance,concentration,cast,"{""type"": ""float""}",False,,,
+,fact_insecticide_resistance,concentration_unit,unit_from_columns,"{""columns"":[""Concentration (%)""],""units"":{""Concentration (%)"":""percent""}}",False,,,
 "Exposure time  (min)",fact_insecticide_resistance,exposure_time,cast,"{""type"": ""int""}",False,,,
 "No. mosquitoes tested",fact_insecticide_resistance,n_insect_tested,cast,"{""type"": ""int""}",False,,,
 "No. mosquitoes dead",fact_insecticide_resistance,n_insect_dead,cast,"{""type"": ""int""}",False,,,

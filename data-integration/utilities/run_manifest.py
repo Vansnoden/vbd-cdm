@@ -19,7 +19,7 @@ from sqlalchemy import text
 
 logger = logging.getLogger(__name__)
 
-TOOL_VERSION = "1.1.0"
+TOOL_VERSION = "1.2.0"
 
 _TRACKED_PACKAGES: tuple[str, ...] = (
     "sqlalchemy", "pandas", "numpy", "geopandas", "shapely", "pyogrio",

@@ -41,6 +41,10 @@ NAME_COLUMN_RE = re.compile(r"^NAME_(\d+)$", re.IGNORECASE)
 
 NAME_SEPARATOR_RE = re.compile(r"[/\\|]")
 
+# Recorded, never converted: the sources do not state the basis a conversion needs.
+CONCENTRATION_UNITS = frozenset({
+    "percent", "ppm", "ng", "ug", "mg", "g", "ug_ml", "mg_l", "unknown",
+})
 
 
 __all__ = [
@@ -63,4 +67,5 @@ __all__ = [
     "DECISION_REJECTED",
     "DECISION_UNRESOLVED",
     "DECISIONS",
+    "CONCENTRATION_UNITS",
 ]

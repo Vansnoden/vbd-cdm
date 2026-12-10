@@ -113,6 +113,7 @@ class MappingTransformer:
             known = {
                 "none", "map", "date_parse", "cast", "split", "unit_convert",
                 "format_date", "coalesce", "derive_category", "concat", "resolve",
+                "unit_from_columns",
             }
             for spec in self.column_specs:
                 if spec.transform_name not in known:
@@ -122,7 +123,8 @@ class MappingTransformer:
                         f"({', '.join(sorted(known))})"
                     )
 
-        params_sourced = {"concat", "coalesce", "format_date", "derive_category"}
+        params_sourced = {"concat", "coalesce", "format_date", "derive_category",
+                          "unit_from_columns"}
 
         for index, row in self.mapping.iterrows():
             transform = str(row.get("transform") or "none").strip().lower()
@@ -489,6 +491,41 @@ class MappingTransformer:
             number = round(number, int(round_to))
         return number
 
+    
+    def _apply_unit_from_columns_transform(
+        self, 
+        params: Optional[Union[str, dict]],
+        extra_context: Optional[dict] = None) -> Any:
+        """The unit declared for whichever of ``params['columns']`` supplied the value."""
+        params = params or {}
+        columns = params.get("columns") or []
+        units = params.get("units") or {}
+        default = params.get("default")
+        if not columns or not extra_context:
+            return default
+
+        null_tokens = {"", "NA", "N/A", "NONE", "NULL", "NAN", "NR"}
+        extra_nulls = params.get("treat_as_null") or []
+        if isinstance(extra_nulls, str):
+            extra_nulls = [extra_nulls]
+        null_tokens.update(str(x).strip().upper() for x in extra_nulls)
+
+        for column in columns:
+            if column not in extra_context:
+                continue
+            value = extra_context[column]
+            if value is None:
+                continue
+            if isinstance(value, float) and pd.isna(value):
+                continue
+            if type(value).__name__ in ("NAType", "NaTType"):
+                continue
+            if isinstance(value, str) and value.strip().upper() in null_tokens:
+                continue
+            return units.get(column, default)
+        return default
+
+
     def _apply_coalesce_transform(self, value: Any,
                                   params: Optional[Union[str, dict]],
                                   extra_context: Optional[dict] = None) -> Any:
@@ -606,7 +643,8 @@ class MappingTransformer:
             params = {}
 
         if transform not in (
-            "format_date", "map", "concat", "coalesce", "derive_category"
+            "format_date", "map", "concat", "coalesce", "derive_category",
+            "unit_from_columns",
         ):
             if value is None:
                 return None
@@ -637,6 +675,8 @@ class MappingTransformer:
             return self._apply_derive_category_transform(
                 value, params, extra_context
             )
+        if transform == "unit_from_columns":
+            return self._apply_unit_from_columns_transform(params, extra_context)
 
         logger.warning("Unknown transform type: %r", transform)
         return value

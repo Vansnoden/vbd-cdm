@@ -6,7 +6,10 @@ import json
 from datetime import date, datetime
 from typing import Any, FrozenSet, Optional
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from .constants import DECISIONS as DECISION_VALUES
+from utilities.constants import CONCENTRATION_UNITS, DECISIONS as DECISION_VALUES
+LOCATION_CLASSES = frozenset({"boundary", "grid", "site", "occurrence"})
+ADMIN_LEVELS = frozenset({"admin0", "admin1", "admin2", "admin3"})
+
 
 _FROM_ATTRS = ConfigDict(from_attributes=True)
 _DECISIONS_CACHE: dict[str, FrozenSet[str]] = {}
@@ -134,12 +137,37 @@ class DimLocationCreate(BaseModel):
     country_name: Optional[str] = None
     country_code: Optional[str] = None
     admin_level: Optional[str] = None
+    location_class: Optional[str] = "site"
     centroid_lat: Optional[float] = None
     centroid_lon: Optional[float] = None
     standard_code: Optional[str] = Field(None, max_length=100)
     concept_id: Optional[int] = None
     parent_location_id: Optional[int] = None
     origin: Optional[str] = "source"
+
+    @field_validator("admin_level")
+    @classmethod
+    def _check_level(cls, v: Optional[str]) -> Optional[str]:
+        if v is None or not str(v).strip():
+            return None
+        candidate = str(v).strip().lower()
+        if candidate not in ADMIN_LEVELS:
+            raise ValueError(
+                f"admin_level must be one of {sorted(ADMIN_LEVELS)}; "
+                f"{v!r} is a location class, not a tier - use location_class")
+        return candidate
+
+    @field_validator("location_class")
+    @classmethod
+    def _check_class(cls, v: Optional[str]) -> Optional[str]:
+        if v is None or not str(v).strip():
+            return None
+        candidate = str(v).strip().lower()
+        if candidate not in LOCATION_CLASSES:
+            raise ValueError(
+                f"location_class must be one of {sorted(LOCATION_CLASSES)}, "
+                f"got {v!r}")
+        return candidate
 
     @field_validator("centroid_lat")
     @classmethod
@@ -366,7 +394,7 @@ class FactDiseaseCaseCreate(BaseModel):
     age_group: Optional[str] = None
     sex: Optional[str] = None
     outcome: Optional[str] = "unknown"
-    case_count: Optional[int] = Field(1, ge=1)
+    case_count: Optional[int] = Field(0, ge=0)
 
     @field_validator("date_id_onset", "date_id_reported")
     @classmethod
@@ -392,10 +420,8 @@ class FactDiseaseCaseCreate(BaseModel):
 
 
 class FactInsecticideResistanceCreate(BaseModel):
-    """A ``fact_insecticide_resistance`` row.
-
-    ``concentration`` is genuinely NULL-able; NULL is its own key, not a sentinel.
-    """
+    """A ``fact_insecticide_resistance`` row. ``concentration`` is NULL-able;
+    a non-NULL concentration must name its unit."""
 
     location_id: int
     date_id: str
@@ -404,6 +430,7 @@ class FactInsecticideResistanceCreate(BaseModel):
     test_type_code: str
     source_code: str
     concentration: Optional[float] = None
+    concentration_unit: Optional[str] = Field(None, max_length=20)
     exposure_time: Optional[int] = None
     n_insect_tested: Optional[int] = None
     n_insect_susceptible: Optional[int] = None
@@ -436,6 +463,35 @@ class FactInsecticideResistanceCreate(BaseModel):
                 "concentration cannot be negative; use None to record that the "
                 "assay had no concentration")
         return v
+
+    @field_validator("concentration_unit")
+    @classmethod
+    def _check_unit(cls, v: Optional[str]) -> Optional[str]:
+        """A unit outside the controlled set is a data-entry error."""
+        if v is None:
+            return v
+        candidate = v.strip().lower()
+        if candidate not in CONCENTRATION_UNITS:
+            raise ValueError(
+                f"concentration_unit must be one of "
+                f"{sorted(CONCENTRATION_UNITS)}, got {v!r}")
+        return candidate
+
+    @model_validator(mode="after")
+    def _unit_travels_with_concentration(self) -> "FactInsecticideResistanceCreate":
+        """A concentration without a unit, or a unit without a concentration, is
+        not a measurement and would silently merge across units."""
+        if self.concentration is not None and self.concentration_unit is None:
+            raise ValueError(
+                f"concentration {self.concentration!r} carries no unit. Record "
+                f"one of {sorted(CONCENTRATION_UNITS)}: without it, 0.05 percent "
+                f"and 0.05 ug are indistinguishable and the natural key merges "
+                f"them.")
+        if self.concentration is None and self.concentration_unit is not None:
+            raise ValueError(
+                f"concentration_unit {self.concentration_unit!r} was supplied "
+                f"with no concentration; drop the unit or supply the value.")
+        return self
 
     @field_validator("mortality")
     @classmethod

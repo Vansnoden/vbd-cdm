@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: "If you use this software, cite it as below."
+title: "vbd-cdm: a common data model for vector-borne disease surveillance data"
+type: software
+version: 1.2.0
+date-released: 2026-12-09
+license: MIT
+authors:
+  - family-names: Atagong
+    given-names: Salvador D.
+repository-code: "https://github.com/vansnoden/vbd-cdm"
+url: "https://github.com/vansnoden/vbd-cdm"
+abstract: >-
+  An integration pipeline and dimensional common data model for heterogeneous
+  vector-borne disease surveillance data. It ingests source files through declarative
+  mapping tables, resolves free-text values against external vocabularies through a
+  deterministic four-rung ladder, records every resolution decision in an append-only
+  ledger, and verifies the resulting database with automated checks, row accounting
+  and content digests.
+keywords:
+  - vector-borne disease
+  - malaria
+  - data integration
+  - common data model
+  - vocabulary
+  - reproducibility

@@ -1,21 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Boundary alignment: GID strings first, point-in-polygon second.
-
-Layer names, GID columns, name columns and admin-level labels all come from the
-location pack's manifest. Nothing here names a country, a region or a unit.
-
-Two GID grammars are read:
-
-    GADM 3.6   GID_0_KEN  GID_1_KEN.3  GID_2_KEN.3.1
-    GADM 4.x   KEN        KEN.3_1      KEN.3.1_1
-
-``dim_location.location_code`` is not a GID. The ingest mappings write
-"<name>/<lat>/<lon>" there, deliberately, so a newly seen site keeps its own
-identity instead of collapsing into a boundary unit. Matching on GID equality
-alone therefore places nothing, which is why the spatial pass exists: every row
-that carries coordinates is assigned the deepest polygon containing its
-centroid, and its parent is read from that GID's own parent.
-"""
+"""Boundary alignment: GID equality first, point-in-polygon second."""
+# Layer names, GID columns and level labels all come from the location pack manifest.
+# GADM 3.6 GIDs read GID_2_KEN.3.1; GADM 4.x reads KEN.3.1_1. dim_location.location_code
+# is not a GID (the mappings write "<name>/<lat>/<lon>"), which is why geometry exists.
+# location_class says what a row is; admin_level says which tier it resolved to.
 
 from __future__ import annotations
 
@@ -26,7 +14,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 import geopandas as gpd
 import pandas as pd
-from sqlalchemy import bindparam, text
+from sqlalchemy import bindparam, inspect, text
 
 from database.geoutils import haversine_distance
 from database.session import require_identifier
@@ -37,6 +25,12 @@ logger = logging.getLogger(__name__)
 
 
 DEFAULT_REGISTRY_PATH = Path(__file__).resolve().parent.parent / "vocabularies" / "registry"
+
+BOUNDARY_CLASS = "boundary"
+GRID_CLASS = "grid"
+SITE_CLASS = "site"
+OCCURRENCE_CLASS = "occurrence"
+LOCATION_CLASSES = (BOUNDARY_CLASS, GRID_CLASS, SITE_CLASS, OCCURRENCE_CLASS)
 
 _REGISTRY_CACHE: dict = {}
 _WARNED: set = set()
@@ -56,6 +50,21 @@ def _text(value: Any) -> str:
     except Exception:  # noqa: BLE001
         return ""
     return str(value).strip()
+
+
+def _class_of(value: Any) -> Optional[str]:
+    """A recognised location class, lower-cased, or None."""
+    text_value = _text(value).lower()
+    return text_value if text_value in LOCATION_CLASSES else None
+
+
+def _has_column(session, table: str, column: str) -> bool:
+    """Whether ``table.column`` exists, so a pre-migration database still runs."""
+    try:
+        return column in {c["name"] for c in
+                          inspect(session.get_bind()).get_columns(table)}
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _warn_once(marker: str, message: str, *args: Any) -> None:
@@ -421,8 +430,11 @@ def resolve_parent_locations(session, *,
                              levels: Optional[Iterable[int]] = None,
                              dry_run: bool = False,
                              spatial: bool = True) -> Dict[str, Any]:
-    """Label ``admin_level``, stamp ``standard_code`` and set ``parent_location_id``.
+    """Parent a place to the unit containing it, and a unit to its own parent.
     """
+    # A place's parent is the unit it sits in, not that unit's parent: the R
+    # study area descends county -> ward -> place, and the tier is read off the
+    # parent. A unit's parent stays its structural parent, never itself.
     pack = _active_location_pack(pack_id, registry)
     specs = {spec["level"]: spec for spec in _layer_specs(pack, levels=levels)}
 
@@ -441,6 +453,12 @@ def resolve_parent_locations(session, *,
     boundary, seen_countries, countries_skipped = _boundary_index(
         hierarchy, specs, allowed_countries)
 
+    empty = {"rows_examined": 0, "admin_level_set": 0, "parents_set": 0,
+             "unmatched": 0, "countries_skipped": countries_skipped,
+             "boundary_indexed": len(boundary), "placed_by_gid": 0,
+             "placed_by_geometry": 0, "grid_parented": 0, "updates": 0,
+             "dry_run": bool(dry_run)}
+
     if not boundary:
         logger.warning(
             "  no boundary rows indexed (pack %r, levels %s, requested countries "
@@ -448,20 +466,17 @@ def resolve_parent_locations(session, *,
             pack.pack_id, sorted(specs), sorted(allowed_countries or ()) or "(all)",
             ", ".join(f"{c}={n}" for c, n in sorted(seen_countries.items()))
             or "(none)")
-        return {"rows_examined": 0, "admin_level_set": 0, "parents_set": 0,
-                "unmatched": 0, "countries_skipped": countries_skipped,
-                "boundary_indexed": 0, "placed_by_gid": 0, "placed_by_geometry": 0,
-                "dry_run": bool(dry_run)}
+        return empty
 
+    select_class = "location_class" if _has_column(
+        session, "dim_location", "location_class") else "NULL"
     rows = session.execute(text(
-        "SELECT location_id, name, location_code, admin_level, country_code, "
+        "SELECT location_id, name, location_code, admin_level, "
+        f"       {select_class} AS location_class, country_code, "
         "       centroid_lat, centroid_lon, parent_location_id, standard_code "
         "FROM dim_location ORDER BY location_id")).mappings().all()
     if not rows:
-        return {"rows_examined": 0, "admin_level_set": 0, "parents_set": 0,
-                "unmatched": 0, "countries_skipped": countries_skipped,
-                "boundary_indexed": len(boundary), "placed_by_gid": 0,
-                "placed_by_geometry": 0, "dry_run": bool(dry_run)}
+        return empty
 
     frame = pd.DataFrame([dict(row) for row in rows])
     frame["centroid_lat"] = pd.to_numeric(frame["centroid_lat"], errors="coerce")
@@ -470,6 +485,10 @@ def resolve_parent_locations(session, *,
     grid_level = getattr(pack, "grid_level", None)
 
     def _is_grid(record: "pd.Series") -> bool:
+        """Whether the row is a grid cell, from its class first."""
+        declared = _class_of(record.get("location_class"))
+        if declared is not None:
+            return declared == GRID_CLASS
         label = _text(record.get("admin_level"))
         if grid_level and label == grid_level:
             return True
@@ -479,8 +498,14 @@ def resolve_parent_locations(session, *,
     existing_parent = dict(zip(frame["location_id"].astype(int),
                               frame["parent_location_id"]))
 
+    def _is_the_unit(record: Mapping[str, Any], gid: str) -> bool:
+        """True when the row itself is the boundary unit named by ``gid``."""
+        return (_text(record.get("location_code")) == gid
+                or _text(record.get("standard_code")) == gid)
+
     # ---- 1. GID equality ------------------------------------------------
     placed: Dict[int, Tuple[str, str]] = {}
+    frame_by_id = {int(r["location_id"]): r for r in frame.to_dict("records")}
     by_gid = 0
     for record in frame.to_dict("records"):
         gid = _text(record.get("location_code"))
@@ -497,8 +522,8 @@ def resolve_parent_locations(session, *,
             (~frame["_is_grid"]) & (~frame["location_id"].astype(int).isin(placed))]
         admin_points = _points_frame(pending_admin)
         if not admin_points.empty:
-            spatial_admin = _containing_gid(admin_points, hierarchy, specs)
-            for location_id, (gid, admin_level) in spatial_admin.items():
+            for location_id, (gid, admin_level) in sorted(
+                    _containing_gid(admin_points, hierarchy, specs).items()):
                 placed[location_id] = (gid, admin_level)
                 by_geometry += 1
 
@@ -521,8 +546,17 @@ def resolve_parent_locations(session, *,
     admin_level_set = parents_set = 0
 
     for location_id, (gid, admin_level) in sorted(placed.items()):
-        current = frame.loc[frame["location_id"].astype(int) == location_id].iloc[0]
-        parent_id, _parent_code = _parent_of_gid(gid)
+        current = frame_by_id.get(location_id) or {}
+        parent_id: Optional[int] = None
+        if _is_the_unit(current, gid):
+            parent_id, _code = _parent_of_gid(gid)
+        else:
+            container = gid_to_location.get(gid)
+            if container is not None and container != location_id:
+                parent_id = container
+            else:
+                parent_id, _code = _parent_of_gid(gid)
+
         entry: Dict[str, Any] = {"location_id": location_id,
                                  "admin_level": None,
                                  "standard_code": None,
@@ -539,23 +573,25 @@ def resolve_parent_locations(session, *,
                ("admin_level", "standard_code", "parent_location_id")):
             updates.append(entry)
 
-    # ---- 3. Grid cells: parent from the containing polygon ---------------
+    # ---- 3. Grid cells: the containing unit is the parent ---------------
     grid_parented = 0
     if spatial and not frame.empty:
         pending_grid = frame[frame["_is_grid"]]
         if not pending_grid.empty:
             grid_points = _points_frame(pending_grid)
             if not grid_points.empty:
-                for location_id, (gid, _label) in sorted(
+                for location_id, (gid, label) in sorted(
                         _containing_gid(grid_points, hierarchy, specs).items()):
-                    if existing_parent.get(location_id) is not None:
+                    container = gid_to_location.get(gid)
+                    if container is None or container == location_id:
                         continue
-                    parent_id, _parent_code = _parent_of_gid(gid)
-                    if parent_id is None or parent_id == location_id:
+                    if (existing_parent.get(location_id) == container
+                            and _text(frame_by_id.get(location_id, {}).get(
+                                "admin_level")) == label):
                         continue
                     updates.append({
-                        "location_id": location_id, "admin_level": None,
-                        "standard_code": None, "parent_location_id": parent_id})
+                        "location_id": location_id, "admin_level": label,
+                        "standard_code": None, "parent_location_id": container})
                     grid_parented += 1
 
     written = _apply_updates(session, updates, dry_run)
@@ -564,18 +600,18 @@ def resolve_parent_locations(session, *,
     logger.info(
         "  parent resolution (pack %r): %d boundary GID(s) indexed, %d row(s) "
         "examined, %d placed by GID, %d placed by geometry, %d labelled, "
-        "%d parented, %d grid cell(s) parented, %d unmatched, %d skipped by "
-        "country, %d update(s)%s",
+        "%d re-parented to their containing unit, %d grid cell(s) parented, "
+        "%d unmatched, %d skipped by country, %d update(s)%s",
         pack.pack_id, len(boundary), len(frame), by_gid, by_geometry,
         admin_level_set, parents_set, grid_parented, max(0, unmatched),
         countries_skipped, written, " (dry run)" if dry_run else "")
 
     if by_gid == 0 and by_geometry == 0:
         logger.warning(
-            "  nothing was placed. No location_code is a boundary GID and no "
-            "administrative row carries usable centroid_lat/centroid_lon. Check: "
-            "SELECT admin_level, COUNT(*), SUM(centroid_lat IS NULL) FROM "
-            "dim_location GROUP BY admin_level;")
+            "  nothing was placed. No location_code is a boundary GID and no row "
+            "carries usable centroid_lat/centroid_lon. Check: "
+            "SELECT location_class, admin_level, COUNT(*), "
+            "SUM(centroid_lat IS NULL) FROM dim_location GROUP BY 1, 2;")
 
     return {"rows_examined": len(frame), "admin_level_set": admin_level_set,
             "parents_set": parents_set, "grid_parented": grid_parented,
@@ -583,7 +619,6 @@ def resolve_parent_locations(session, *,
             "boundary_indexed": len(boundary), "placed_by_gid": by_gid,
             "placed_by_geometry": by_geometry, "updates": written,
             "dry_run": bool(dry_run)}
-
 
 # ---------------------------------------------------------------------------
 # attach_admin_concepts
@@ -670,6 +705,7 @@ def reassign_grid_facts_to_admin(session, *, pack_id: Optional[str] = None,
     is strict ``<``, so an exact distance tie is won by the lowest
     ``location_id``.
     """
+    # Targets are boundary rows only: a site whose tier is admin3 is not a unit.
     pack = _active_location_pack(pack_id, registry)
 
     grid_level = pack.grid_level
@@ -682,15 +718,21 @@ def reassign_grid_facts_to_admin(session, *, pack_id: Optional[str] = None,
     if not admin_levels:
         raise RuntimeError(f"pack {pack.pack_id!r} declares no `admin_level_map`.")
 
+    select_class = "location_class" if _has_column(
+        session, "dim_location", "location_class") else "NULL"
     rows = session.execute(text(
-        "SELECT location_id, name, admin_level, centroid_lat, centroid_lon "
+        "SELECT location_id, name, admin_level, "
+        f"       {select_class} AS location_class, centroid_lat, centroid_lon "
         "FROM dim_location ORDER BY location_id")).fetchall()
 
     by_level: Dict[str, List[Tuple[int, float, float]]] = {}
     grid_locations: List[Tuple[int, float, float]] = []
+    site_rows_skipped = 0
 
-    for location_id, _name, admin_level, centroid_lat, centroid_lon in rows:
+    for (location_id, _name, admin_level, location_class,
+         centroid_lat, centroid_lon) in rows:
         label = _text(admin_level)
+        declared = _class_of(location_class)
         try:
             lat, lon = float(centroid_lat), float(centroid_lon)
         except (TypeError, ValueError):
@@ -699,15 +741,21 @@ def reassign_grid_facts_to_admin(session, *, pack_id: Optional[str] = None,
             continue
         if not (-90.0 <= lat <= 90.0) or not (-180.0 <= lon <= 180.0):
             continue
-        if label == grid_level:
+
+        is_grid = (declared == GRID_CLASS) if declared else (label == grid_level)
+        if is_grid:
             grid_locations.append((int(location_id), lat, lon))
-        elif label in admin_levels:
+        elif label in admin_levels and declared in (None, BOUNDARY_CLASS):
             by_level.setdefault(label, []).append((int(location_id), lat, lon))
+        elif label in admin_levels:
+            site_rows_skipped += 1
 
     base = {"grid_level": grid_level, "tie_break": "location_id ascending",
+            "non_boundary_rows_skipped": site_rows_skipped,
             "dry_run": bool(dry_run)}
     if not grid_locations:
-        logger.info("  no grid locations found (grid_level=%r)", grid_level)
+        logger.info("  no grid cells found (location_class=%r, admin_level=%r)",
+                    GRID_CLASS, grid_level)
         return dict(base, grid_locations=0, admin_locations=0, reassigned=0,
                     unmatched=0, pruned=0)
 
@@ -722,7 +770,7 @@ def reassign_grid_facts_to_admin(session, *, pack_id: Optional[str] = None,
     if not targets:
         _warn_once(
             f"grid-targets:{pack.pack_id}",
-            "  %d grid location(s) found but no location carries a configured "
+            "  %d grid cell(s) found but no boundary row carries a configured "
             "administrative level (%s); no grid fact reassigned.",
             len(grid_locations), list(admin_levels))
         return dict(base, grid_locations=len(grid_locations), admin_locations=0,
@@ -789,15 +837,22 @@ def reassign_grid_facts_to_admin(session, *, pack_id: Optional[str] = None,
             pruned = len(deletable)
 
     logger.info("  grid reassignment (%r -> %r): %d/%d cell(s), %d fact row(s) "
-                "moved, %d unmatched, %d pruned, tie-break location_id ascending%s",
+                "moved, %d unmatched, %d pruned, %d non-boundary row(s) excluded "
+                "from the targets, tie-break location_id ascending%s",
                 grid_level, target_level, len(nearest), len(grid_locations),
-                reassigned, unmatched, pruned, " (dry run)" if dry_run else "")
+                reassigned, unmatched, pruned, site_rows_skipped,
+                " (dry run)" if dry_run else "")
     return dict(base, grid_locations=len(grid_locations),
                 admin_locations=len(targets), reassigned=reassigned,
                 unmatched=unmatched, pruned=pruned)
 
 
 __all__ = [
+    "BOUNDARY_CLASS",
+    "GRID_CLASS",
+    "LOCATION_CLASSES",
+    "OCCURRENCE_CLASS",
+    "SITE_CLASS",
     "attach_admin_concepts",
     "load_admin_hierarchy",
     "reassign_grid_facts_to_admin",

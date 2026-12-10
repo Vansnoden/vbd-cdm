@@ -1,6 +1,5 @@
 source_column,target_table,target_column,transform,transform_params,required,default_value,static_value,source_data_type
 country,dim_location,country_name,none,,True,,,
-country,dim_location,country_code,none,,False,,,
 site,dim_location,name,concat,"{""columns"": [""country"", ""site"", ""latitude_1"", ""longitude_1""], ""separator"": ""/""}",True,,,
 latitude_1,dim_location,centroid_lat,cast,"{""type"": ""float""}",False,,,
 longitude_1,dim_location,centroid_lon,cast,"{""type"": ""float""}",False,,,
@@ -50,6 +49,7 @@ exposure_period_min,dim_resistance_test_type,exposure_time_unit,none,,False,,min
 ,fact_insecticide_resistance,source_code,none,,True,,VA,
 ,fact_insecticide_resistance,date_id,format_date,"{""columns"": [""year_start"", ""month_start""], ""day_default"": 1}",False,,,
 concentration_percent,fact_insecticide_resistance,concentration,cast,"{""type"": ""float""}",False,,,
+,fact_insecticide_resistance,concentration_unit,unit_from_columns,"{""columns"":[""concentration_percent""],""units"":{""concentration_percent"":""percent""}}",False,,,
 exposure_period_min,fact_insecticide_resistance,exposure_time,cast,"{""type"": ""int""}",False,,,
 mosquitoes_tested_n,fact_insecticide_resistance,n_insect_tested,cast,"{""type"": ""int""}",False,,,
 resistant_susceptible_n,fact_insecticide_resistance,n_insect_susceptible,cast,"{""type"": ""int""}",False,,,

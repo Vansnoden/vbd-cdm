@@ -1,4 +1,4 @@
-location_code,date,variable,value
-loc-1,2020-01-01,temperature_mean,24.8
-loc-1,2020-01-02,temperature_mean,25.1
-loc-1,2020-01-01,rainfall_total,0.0
+lat,lon,time,variable,value
+-0.1,34.7,2020-01-01,t2m,297.4
+-0.1,34.7,2020-01-02,t2m,298.1
+-0.1,34.7,2020-01-01,tp,0.0021

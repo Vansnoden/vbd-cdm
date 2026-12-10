@@ -1,75 +1,71 @@
-# One-command entry points. Nothing here is required by the code: main.py and
-# scripts/*.py run standalone. These targets exist so a reader can reproduce the
-# paper's figures and the test suite without reading the docs first.
-RECIPEPREFIX = >
-
 PYTHON ?= python
-DB ?= vbd_cdm.db
 CONFIG ?= base_config.yaml
+DB     ?= vbd_cdm.db
+EVAL   ?= outputs/evaluation
+GOLD   ?= outputs/evaluation/gold
 
-.PHONY: help install test lint cov demo golden er docs snapshot samples export \
-        clean fix-cases resistance
+.PHONY: help env lock migrate run run-dry test coverage evaluate inputs digest \
+        digest-twice gold-export gold-score golden er archive clean distclean
 
-help:
-> @echo "install     pip install -e '.[dev,geo,raster,stats]'"
-> @echo "test        pytest"
-> @echo "cov         pytest with coverage, term + html report"
-> @echo "lint        ruff check"
-> @echo "demo        alembic upgrade head, then run the configured pipeline"
-> @echo "golden      regenerate tests/fixtures/golden from \$$DB"
-> @echo "er          render er_diagram_publication.png"
-> @echo "docs        build the sphinx docs into docs/_build/html"
-> @echo "snapshot    export every CDM table of \$$DB to outputs/snapshot"
-> @echo "samples     schema summary + per-table samples into outputs/"
-> @echo "export      one wide CSV of every fact table into outputs/"
-> @echo "fix-cases   burden-expansion preflight (read-only)"
-> @echo "resistance  recompute resistance_status, then verify"
-> @echo "clean       remove build/run artefacts (never the database)"
+help:  ## list targets
+	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-14s %s\n", $$1, $$2}'
 
-install:
-> $(PYTHON) -m pip install --upgrade pip
-> $(PYTHON) -m pip install -e '.[dev,geo,raster,stats]'
+env:  ## create the conda environment from environment.yml
+	conda env create -f environment.yml || conda env update -f environment.yml
 
-test:
-> $(PYTHON) -m pytest -q
+lock:  ## freeze the installed versions into requirements.lock
+	$(PYTHON) -m pip freeze --exclude-editable > requirements.lock
 
-cov:
-> $(PYTHON) -m pytest -q --cov --cov-report=term-missing --cov-report=html
+migrate:  ## apply the schema migrations
+	alembic upgrade head
 
-lint:
-> -$(PYTHON) -m ruff check .
+run:  ## full pipeline: ingest, consolidate, summarise
+	$(PYTHON) main.py --config $(CONFIG)
 
-demo:
-> $(PYTHON) -m alembic upgrade head
-> $(PYTHON) main.py --config $(CONFIG)
+run-dry:  ## exercise every step without writing a row
+	$(PYTHON) main.py --config $(CONFIG) --dry-run
 
-golden:
-> $(PYTHON) scripts/snapshot_golden.py --db-path $(DB)
+test:  ## run the test suite
+	$(PYTHON) -m pytest -q
 
-er:
-> $(PYTHON) scripts/generate_er_neo.py
+coverage:  ## run the tests with line coverage
+	$(PYTHON) -m pytest -q --cov --cov-report=term-missing
 
-docs:
-> $(PYTHON) -m sphinx -b html docs docs/_build/html
+inputs:  ## verify data/inputs.csv and record any missing SHA-256
+	$(PYTHON) scripts/check_inputs.py --write
 
-snapshot:
-> $(PYTHON) scripts/snapshot_golden.py --db-path $(DB) --output-dir outputs/snapshot
+evaluate:  ## run C01-C18 and write the evaluation reports
+	$(PYTHON) scripts/evaluate.py check --out $(EVAL)
 
-samples:
-> $(PYTHON) -c "from utilities.database_summary import schema_summary_to_csv, export_all_table_samples; \
-> schema_summary_to_csv('outputs/schema_summary.csv'); \
-> export_all_table_samples('outputs/table_samples', rows_per_table=100)"
+digest:  ## print the CDM content digest
+	$(PYTHON) scripts/evaluate.py digest --out $(EVAL)/digest.json
 
-export:
-> $(PYTHON) scripts/export_to_csv.py --out outputs/cdm_export.csv
+digest-twice:  ## build twice from empty and compare the digests
+	rm -f $(DB) $(DB)-wal $(DB)-shm
+	$(PYTHON) main.py --config $(CONFIG)
+	$(PYTHON) scripts/evaluate.py digest --out $(EVAL)/digest_a.json
+	mv $(DB) $(DB).run1
+	$(PYTHON) main.py --config $(CONFIG)
+	$(PYTHON) scripts/evaluate.py digest --out $(EVAL)/digest_b.json
+	$(PYTHON) scripts/evaluate.py compare --a $(EVAL)/digest_a.json --b $(EVAL)/digest_b.json
 
-fix-cases:
-> $(PYTHON) scripts/fix_cases.py --check
+gold-export:  ## sample governed values into labelling CSVs
+	$(PYTHON) scripts/evaluate.py gold-export --out $(GOLD)
 
-resistance:
-> $(PYTHON) scripts/fix_resistance_status.py
+gold-score:  ## score the labelled CSVs
+	$(PYTHON) scripts/evaluate.py gold-score --dir $(GOLD)
+
+golden:  ## regenerate the golden snapshot from the current database
+	$(PYTHON) scripts/snapshot_golden.py --db-path $(DB)
+
+er:  ## render the publication ER diagram
+	$(PYTHON) scripts/generate_er_neo.py
+
+archive:  ## bundle the submission artefacts under paper/
+	$(PYTHON) scripts/archive_submission.py --config $(CONFIG) --out paper
 
 clean:
-> rm -rf build dist .pytest_cache .ruff_cache htmlcov .coverage docs/_build
-> find . -name '__pycache__' -type d -prune -exec rm -rf {} +
-> @echo "kept: $(DB), logs/, outputs/"
+	rm -rf .pytest_cache .coverage htmlcov $(EVAL)/*.json $(EVAL)/*.md
+
+distclean: clean
+	rm -f $(DB) $(DB)-wal $(DB)-shm $(DB).run1

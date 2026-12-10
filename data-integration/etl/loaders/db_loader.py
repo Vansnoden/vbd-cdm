@@ -57,7 +57,8 @@ NATURAL_KEY_CONFIG: Dict[str, Dict[str, Any]] = {
     },
     "fact_insecticide_resistance": {
         "columns": ["location_id", "date_id", "vector_code", "insecticide_code",
-                    "test_type_code", "source_code", "concentration"],
+                    "test_type_code", "source_code", "concentration",
+                    "concentration_unit"],
         "sentinels": {},
     },
     "fact_bionomics": {
@@ -75,6 +76,10 @@ NATURAL_KEY_CONFIG: Dict[str, Dict[str, Any]] = {
                     "case_status", "age_group", "sex"],
         "sentinels": {"case_status": "", "age_group": "", "sex": ""},
     },
+}
+
+_NULL_KEY_DROP: Dict[str, Tuple[str, ...]] = {
+    "fact_insecticide_resistance": ("concentration", "concentration_unit"),
 }
 
 _CONFLICT_WHERE: Dict[str, Any] = {
@@ -115,20 +120,36 @@ def _sum_or_null(series: pd.Series) -> Any:
     return pd.to_numeric(series, errors="coerce").sum(min_count=1)
 
 
+def _null_on_merge(series: pd.Series) -> Any:
+    """A rate whose denominator is not the merged count cannot be re-derived."""
+    return None
+
+
+def _distinct_or_null(series: pd.Series) -> Any:
+    """The single distinct value, or NULL when the group disagrees."""
+    values = {value for value in series if not _null_like(value)}
+    return values.pop() if len(values) == 1 else None
+
+
+NULL_ON_MERGE: Tuple[str, ...] = ("density_per_trap", "infection_rate")
+
+MEASURE_AGGREGATES: Dict[str, Dict[str, Any]] = {
+    # Two trap collections at one site on one night are two samples: their counts
+    # add, but a rate cannot be re-derived without its own denominator, so it is
+    # set NULL rather than averaged over a count it does not belong to.
+    "fact_vector_observation": {
+        "count": _sum_or_null,
+        "density_per_trap": _null_on_merge,
+        "infection_rate": _null_on_merge,
+        "tested_for_pathogen": _distinct_or_null,
+        "infection_status": _distinct_or_null,
+    },
+}
+
+
 def _mean_or_null(series: pd.Series) -> Any:
     """Mean of a nullable measurement, staying NULL when there is none."""
     return pd.to_numeric(series, errors="coerce").mean()
-
-
-MEASURE_AGGREGATES: Dict[str, Dict[str, Any]] = {
-    # Two trap collections at one site on one night are two samples, not a
-    # duplicate: their counts add. Empty the dict to keep last-wins instead.
-    "fact_vector_observation": {
-        "count": _sum_or_null,
-        "density_per_trap": _mean_or_null,
-        "infection_rate": _mean_or_null,
-    },
-}
 
 
 @dataclass(frozen=True)
@@ -142,14 +163,32 @@ class _ConflictTarget:
 class DBLoader:
     """Loads DataFrames into the CDM tables."""
 
-    def __init__(self, batch_size: int = 1000, upsert: bool = True,
-                 use_copy: bool = False) -> None:
+    def __init__(self, 
+        batch_size: int = 1000, 
+        upsert: bool = True,
+        use_copy: bool = False) -> None:
         self.batch_size = batch_size
         self.upsert = upsert
         self.use_copy = use_copy
         self._table_models = self._build_model_map()
         self._db_type = self._detect_db_type()
-        self._drop_hook = None
+
+    def _note_drop(self, table_name: str, reason: str, count: int = 1) -> None:
+        """Rows discarded inside load_table, already counted as staged."""
+        if count:
+            logger.debug("  %s: dropped %d row(s) (%s)",
+                         table_name, int(count), reason)
+
+    def drop(self, table_name: str, reason: str, count: int = 1) -> None:
+        """Rows the caller removed before load_table saw them."""
+        if count:
+            logger.debug("  %s: discarded %d row(s) before load (%s)",
+                         table_name, int(count), reason)
+
+    def _note(self, table_name: str, key: str, count: int = 1) -> None:
+        """A non-drop fact about one table's rows, for an auditing subclass."""
+        if count:
+            logger.debug("  %s: %s=%d", table_name, key, int(count))
 
     def _build_model_map(self) -> Dict[str, Any]:
         """Map table names to SQLAlchemy model classes, by derivation."""
@@ -169,15 +208,6 @@ class DBLoader:
             return "mysql"
         raise ValueError(f"Unsupported database type: {DATABASE_URL}")
 
-    def _note_drop(self, table_name: str, reason: str, count: int = 1) -> None:
-        """Report rows this loader discards, through the optional hook."""
-        hook = self._drop_hook
-        if hook is not None and count:
-            hook(table_name, reason, int(count))
-
-    def drop(self, table_name: str, reason: str, count: int = 1) -> None:
-        """Record rows discarded before this loader saw them."""
-        self._note_drop(table_name, reason, count)
 
     def _get_primary_key_columns(self, table_name: str) -> List[str]:
         """The table's primary-key columns, in constraint order."""
@@ -213,7 +243,8 @@ class DBLoader:
         if partial is None:
             return [_ConflictTarget(columns)]
 
-        null_columns = tuple(c for c in columns if c != "concentration")
+        null_columns = tuple(c for c in columns
+                             if c not in _NULL_KEY_DROP.get(table_name, ()))
         if batch is None:
             return [_ConflictTarget(columns)]
 
@@ -225,6 +256,7 @@ class DBLoader:
         if has_null:
             targets.append(_ConflictTarget(null_columns, partial))
         return targets or [_ConflictTarget(columns)]
+
 
     def _split_by_conflict_target(self, table_name: str, pk_cols: List[str],
                                   batch: Sequence[Dict[str, Any]]
@@ -280,21 +312,34 @@ class DBLoader:
 
         return self._collapse(df, table_name, dedup_cols)
 
-    def _collapse(self, df: pd.DataFrame, table_name: str,
-                  dedup_cols: List[str]) -> pd.DataFrame:
+    
+    def _collapse(self, 
+        df: pd.DataFrame, 
+        table_name: str,
+        dedup_cols: List[str]) -> pd.DataFrame:
         """Merge or drop in-batch rows that share one natural key."""
         policy = MEASURE_AGGREGATES.get(table_name)
         before = len(df)
 
         if policy:
+            rates_before = {
+                column: int(df[column].notna().sum())
+                for column in NULL_ON_MERGE if column in df.columns
+            }
             merged = self._aggregate(df, dedup_cols, policy)
             collapsed = before - len(merged)
             if collapsed:
-                logger.info(
-                    "  Merged %d row(s) within the batch for %s by %s, summing "
-                    "the measurement columns (%s)", collapsed, table_name,
-                    dedup_cols, ", ".join(sorted(policy)))
+                logger.info("  %s: merged %d row(s) by %s, summing the counts",
+                            table_name, collapsed, dedup_cols)
                 self._note_drop(table_name, "merged_by_natural_key", collapsed)
+                for column, present in rates_before.items():
+                    lost = present - int(merged[column].notna().sum())
+                    if lost:
+                        logger.info(
+                            "  %s: %d %s value(s) set NULL because the merged "
+                            "count is not that rate's denominator",
+                            table_name, lost, column)
+                        self._note(table_name, f"rate_nulled:{column}", lost)
             return merged
 
         try:
@@ -314,6 +359,7 @@ class DBLoader:
                 collapsed, table_name, dedup_cols)
             self._note_drop(table_name, "duplicate_natural_key", collapsed)
         return df
+
 
     @staticmethod
     def _aggregate(df: pd.DataFrame, keys: Sequence[str],

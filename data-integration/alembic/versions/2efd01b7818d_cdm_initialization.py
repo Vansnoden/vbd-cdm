@@ -1,8 +1,8 @@
-"""empty message
+"""CDM initialization.
 
-Revision ID: d6d21c46daa3
+Revision ID: 2efd01b7818d
 Revises: 
-Create Date: 2026-11-23 04:58:55.986676
+Create Date: 2026-12-09 21:19:06.363961
 
 """
 from typing import Sequence, Union
@@ -12,7 +12,7 @@ import sqlalchemy as sa
 
 
 # revision identifiers, used by Alembic.
-revision: str = 'd6d21c46daa3'
+revision: str = '2efd01b7818d'
 down_revision: Union[str, Sequence[str], None] = None
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
@@ -362,6 +362,7 @@ def upgrade() -> None:
     sa.Column('test_type_code', sa.String(length=100), nullable=False),
     sa.Column('source_code', sa.String(length=100), nullable=False),
     sa.Column('concentration', sa.Float(), nullable=True),
+    sa.Column('concentration_unit', sa.String(length=20), nullable=True),
     sa.Column('exposure_time', sa.Integer(), nullable=True),
     sa.Column('n_insect_tested', sa.Integer(), nullable=True),
     sa.Column('n_insect_susceptible', sa.Integer(), nullable=True),
@@ -384,7 +385,7 @@ def upgrade() -> None:
     sa.ForeignKeyConstraint(['test_type_code'], ['dim_resistance_test_type.test_type_code'], ),
     sa.ForeignKeyConstraint(['vector_code'], ['dim_vector.vector_code'], ),
     sa.PrimaryKeyConstraint('resistance_id'),
-    sa.UniqueConstraint('location_id', 'date_id', 'vector_code', 'insecticide_code', 'test_type_code', 'source_code', 'concentration', name='uq_fact_ir_natural')
+    sa.UniqueConstraint('location_id', 'date_id', 'vector_code', 'insecticide_code', 'test_type_code', 'source_code', 'concentration', 'concentration_unit', name='uq_fact_ir_natural')
     )
     with op.batch_alter_table('fact_insecticide_resistance', schema=None) as batch_op:
         batch_op.create_index('idx_fact_resistance_date', ['date_id'], unique=False)
