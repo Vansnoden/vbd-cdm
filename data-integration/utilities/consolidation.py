@@ -1949,30 +1949,36 @@ class DataConsolidator:
     def _collapse_country_rows(self, dry_run: bool = False,
                                limit: int = 10) -> Dict[str, Any]:
         """Merge every extra country-level row into the chain root for its country."""
-        # Adopting a source row usually makes it the root; when its code differs
-        # from the GID a second country row survives. Leaving two rows at country
-        # tier double-counts the top of every chain, so the extra one is merged.
+        # Only the chain owns a root: testing location_class would call a source
+        # row that merely says "country" a root as well, and then nothing merges.
+        # Two rows at country tier double-count the top of every chain beneath.
         rows = self.session.execute(text(
             "SELECT location_id, country_code, admin_level, location_class, origin "
             "FROM dim_location "
             "WHERE LOWER(TRIM(COALESCE(admin_level, ''))) IN ('country', 'admin0') "
             "ORDER BY location_id")).fetchall()
-        roots: Dict[str, int] = {}
+
+        chain_roots: Dict[str, List[int]] = {}
         strays: List[Tuple[int, str]] = []
-        for location_id, code, _level, klass, origin in rows:
+        for location_id, code, _level, _klass, origin in rows:
             iso = str(code or "").strip().upper()
             if not iso:
                 continue
-            is_root = (str(origin or "").strip().lower() == "boundary"
-                       or str(klass or "").strip().lower() == "boundary")
-            if is_root:
-                roots.setdefault(iso, int(location_id))
+            if str(origin or "").strip().lower() == "boundary":
+                chain_roots.setdefault(iso, []).append(int(location_id))
             else:
                 strays.append((int(location_id), iso))
 
+        roots: Dict[str, int] = {}
+        for iso in sorted(chain_roots):
+            ordered = sorted(chain_roots[iso])
+            roots[iso] = ordered[0]
+            for extra in ordered[1:]:
+                strays.append((extra, iso))
+
         merged = skipped = 0
         samples: List[Dict[str, Any]] = []
-        for stray_id, iso in strays:
+        for stray_id, iso in sorted(strays):
             root_id = roots.get(iso)
             if root_id is None or root_id == stray_id:
                 continue
@@ -1991,7 +1997,8 @@ class DataConsolidator:
                 self._update_fact_references(DimLocation, stray_id, root_id)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("  country: could not re-point the facts of %s onto "
-                               "%s: %s; keeping the duplicate.", stray_id, root_id, exc)
+                               "%s: %s; keeping the duplicate.", stray_id, root_id,
+                               exc)
                 skipped += 1
                 continue
             remaining = self._count_references(DimLocation, stray_id)

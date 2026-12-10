@@ -432,9 +432,9 @@ def resolve_parent_locations(session, *,
                              spatial: bool = True) -> Dict[str, Any]:
     """Parent a place to the unit containing it, and a unit to its own parent.
     """
-    # A place's parent is the unit it sits in, not that unit's parent: the R
-    # study area descends county -> ward -> place, and the tier is read off the
-    # parent. A unit's parent stays its structural parent, never itself.
+    # A place's parent is the unit it sits in; a unit's parent is its structural
+    # parent. standard_code never proves ownership: A6b stamps the containing
+    # unit's GID onto every place, so a trap site carries a ward's GID too.
     pack = _active_location_pack(pack_id, registry)
     specs = {spec["level"]: spec for spec in _layer_specs(pack, levels=levels)}
 
@@ -457,7 +457,7 @@ def resolve_parent_locations(session, *,
              "unmatched": 0, "countries_skipped": countries_skipped,
              "boundary_indexed": len(boundary), "placed_by_gid": 0,
              "placed_by_geometry": 0, "grid_parented": 0, "updates": 0,
-             "dry_run": bool(dry_run)}
+             "parented_to_site": 0, "dry_run": bool(dry_run)}
 
     if not boundary:
         logger.warning(
@@ -473,16 +473,26 @@ def resolve_parent_locations(session, *,
     rows = session.execute(text(
         "SELECT location_id, name, location_code, admin_level, "
         f"       {select_class} AS location_class, country_code, "
-        "       centroid_lat, centroid_lon, parent_location_id, standard_code "
-        "FROM dim_location ORDER BY location_id")).mappings().all()
+        "       centroid_lat, centroid_lon, parent_location_id, standard_code, "
+        "       origin FROM dim_location ORDER BY location_id")).mappings().all()
     if not rows:
         return empty
 
     frame = pd.DataFrame([dict(row) for row in rows])
     frame["centroid_lat"] = pd.to_numeric(frame["centroid_lat"], errors="coerce")
     frame["centroid_lon"] = pd.to_numeric(frame["centroid_lon"], errors="coerce")
+    frame_by_id = {int(r["location_id"]): r for r in frame.to_dict("records")}
 
     grid_level = getattr(pack, "grid_level", None)
+
+    def _is_boundary(record: Mapping[str, Any]) -> bool:
+        """Whether the row is a boundary unit rather than a place."""
+        return (_class_of(record.get("location_class")) == BOUNDARY_CLASS
+                or str(record.get("origin") or "").strip().lower() == "boundary")
+
+    def _owns_gid(record: Mapping[str, Any], gid: str) -> bool:
+        """True when the row itself is the boundary unit named by ``gid``."""
+        return _text(record.get("location_code")) == gid and _is_boundary(record)
 
     def _is_grid(record: "pd.Series") -> bool:
         """Whether the row is a grid cell, from its class first."""
@@ -498,14 +508,8 @@ def resolve_parent_locations(session, *,
     existing_parent = dict(zip(frame["location_id"].astype(int),
                               frame["parent_location_id"]))
 
-    def _is_the_unit(record: Mapping[str, Any], gid: str) -> bool:
-        """True when the row itself is the boundary unit named by ``gid``."""
-        return (_text(record.get("location_code")) == gid
-                or _text(record.get("standard_code")) == gid)
-
     # ---- 1. GID equality ------------------------------------------------
     placed: Dict[int, Tuple[str, str]] = {}
-    frame_by_id = {int(r["location_id"]): r for r in frame.to_dict("records")}
     by_gid = 0
     for record in frame.to_dict("records"):
         gid = _text(record.get("location_code"))
@@ -527,8 +531,15 @@ def resolve_parent_locations(session, *,
                 placed[location_id] = (gid, admin_level)
                 by_geometry += 1
 
+    # The index must resolve a GID to the unit that owns it, never to a place
+    # carrying it, or a grid cell ends up parented to a trap site.
     gid_to_location: Dict[str, int] = {}
+    owning: List[Tuple[int, str]] = []
+    containers: List[Tuple[int, str]] = []
     for location_id, (gid, _label) in sorted(placed.items()):
+        record = frame_by_id.get(location_id) or {}
+        (owning if _owns_gid(record, gid) else containers).append((location_id, gid))
+    for location_id, gid in owning + containers:
         gid_to_location.setdefault(gid, location_id)
 
     def _parent_of_gid(gid: str, hops: int = 6) -> Tuple[Optional[int], Optional[str]]:
@@ -548,12 +559,12 @@ def resolve_parent_locations(session, *,
     for location_id, (gid, admin_level) in sorted(placed.items()):
         current = frame_by_id.get(location_id) or {}
         parent_id: Optional[int] = None
-        if _is_the_unit(current, gid):
+        if _owns_gid(current, gid):
             parent_id, _code = _parent_of_gid(gid)
         else:
-            container = gid_to_location.get(gid)
-            if container is not None and container != location_id:
-                parent_id = container
+            containing = gid_to_location.get(gid)
+            if containing is not None and containing != location_id:
+                parent_id = containing
             else:
                 parent_id, _code = _parent_of_gid(gid)
 
@@ -574,7 +585,7 @@ def resolve_parent_locations(session, *,
             updates.append(entry)
 
     # ---- 3. Grid cells: the containing unit is the parent ---------------
-    grid_parented = 0
+    grid_parented = parented_to_site = 0
     if spatial and not frame.empty:
         pending_grid = frame[frame["_is_grid"]]
         if not pending_grid.empty:
@@ -584,6 +595,9 @@ def resolve_parent_locations(session, *,
                         _containing_gid(grid_points, hierarchy, specs).items()):
                     container = gid_to_location.get(gid)
                     if container is None or container == location_id:
+                        continue
+                    if not _is_boundary(frame_by_id.get(container) or {}):
+                        parented_to_site += 1
                         continue
                     if (existing_parent.get(location_id) == container
                             and _text(frame_by_id.get(location_id, {}).get(
@@ -606,6 +620,12 @@ def resolve_parent_locations(session, *,
         admin_level_set, parents_set, grid_parented, max(0, unmatched),
         countries_skipped, written, " (dry run)" if dry_run else "")
 
+    if parented_to_site:
+        logger.warning(
+            "  %d grid cell(s) had no boundary unit to attach to: the only row "
+            "carrying their containing GID is a place. They were left as they "
+            "were and C19 reports any that then reach no country.",
+            parented_to_site)
     if by_gid == 0 and by_geometry == 0:
         logger.warning(
             "  nothing was placed. No location_code is a boundary GID and no row "
@@ -618,8 +638,8 @@ def resolve_parent_locations(session, *,
             "unmatched": max(0, unmatched), "countries_skipped": countries_skipped,
             "boundary_indexed": len(boundary), "placed_by_gid": by_gid,
             "placed_by_geometry": by_geometry, "updates": written,
-            "dry_run": bool(dry_run)}
-
+            "parented_to_site": parented_to_site, "dry_run": bool(dry_run)}
+            
 # ---------------------------------------------------------------------------
 # attach_admin_concepts
 # ---------------------------------------------------------------------------
