@@ -1,28 +1,22 @@
 #!/usr/bin/env Rscript
 # summarize_analysis.R
 #
-# Produce a plain-text summary of the current analysis results.
+# Plain-text summary of the current analysis results.
 #
-# Reads the `analysis_results` bundle from the targets cache, formats
-# every analysis object as text (no plots), and writes the result to
-# analysis_summary.txt in the project root.
+# Reads the `analysis_results` bundle from the targets cache, formats every
+# analysis object as text (no plots), and writes analysis_summary.txt.
 #
 # Usage:
 #   Rscript summarize_analysis.R
 #   Rscript summarize_analysis.R --output custom_path.txt
 #
-# The script is read-only. It does not run the pipeline. If the cache is
-# stale or missing, run `targets::tar_make()` first.
+# Read-only: it does not run the pipeline. Run tar_make() first.
 
 suppressPackageStartupMessages({
   library(targets)
   library(here)
   library(dplyr)
 })
-
-# ---------------------------------------------------------------------------
-# Null-coalescing operator — defined before first use.
-# ---------------------------------------------------------------------------
 
 `%||%` <- function(a, b) if (is.null(a)) b else a
 
@@ -40,15 +34,10 @@ out_path <- if (length(args) >= 2 && args[1] %in% c("-o", "--output")) {
 # ---------------------------------------------------------------------------
 # Output
 #
-# Append-on-write rather than a persistent connection. `on.exit()` at the
-# top level of a sourced script has no function frame to attach to and
-# fires (or fails to fire) unpredictably, leaving the handle invalid. A
-# stateless writer is immune to how the script is invoked — Rscript,
-# source(), R -e — and to being sourced more than once in the same
-# session.
+# Append-on-write rather than a persistent connection: on.exit() at the top
+# level of a sourced script has no frame to attach to.
 # ---------------------------------------------------------------------------
 
-# Truncate the output file at start.
 cat("", file = out_path)
 
 .write <- function(...) {
@@ -71,7 +60,6 @@ cat("", file = out_path)
   .write("-- ", title, " ", strrep("-", max(0, 66 - nchar(title))))
 }
 
-# Formats a single scalar value with a fixed width; NA -> "NA".
 .val <- function(x, digits = 4) {
   if (is.null(x) || length(x) == 0) return("(none)")
   if (length(x) > 1) {
@@ -84,7 +72,6 @@ cat("", file = out_path)
   as.character(x)
 }
 
-# Prints a data.frame / tibble with sensible defaults for the summary.
 .print_df <- function(df, caption = NULL, max_rows = 50) {
   if (!is.null(caption)) .write(caption)
   if (is.null(df) || !is.data.frame(df) || nrow(df) == 0) {
@@ -101,7 +88,6 @@ cat("", file = out_path)
   if (n > show) .write("  ... ", n - show, " more row(s)")
 }
 
-# Unpacks a result that may be a list with an `error` field.
 .has_error <- function(x) is.list(x) && !is.null(x$error)
 .get_error <- function(x) if (.has_error(x)) x$error else NULL
 
@@ -150,6 +136,13 @@ cfg <- res$cfg %||% list()
 .write("max_lag_months   : ", .val(cfg$max_lag_months))
 .write("output_dir       : ", .val(cfg$output_dir))
 
+opts <- res$vc_opts %||% list()
+if (length(opts)) {
+  .write("vector_climate   : min_n = ", .val(opts$min_n),
+         ", min_sites = ", .val(opts$min_sites),
+         ", max_grid_distance_km = ", .val(opts$max_grid_distance_km))
+}
+
 # ---------------------------------------------------------------------------
 # 2. Data availability
 # ---------------------------------------------------------------------------
@@ -169,22 +162,35 @@ if (!is.null(res$locations) && nrow(res$locations) > 0) {
 
 .write("Grid locations resolved:  ", nrow(res$grid_locations %||% data.frame()))
 
+.subsection("Site to grid-cell pairing")
+sg <- res$site_grid
+.write("input location_class    : site and occurrence rows only")
+.write("candidate cells         : grid rows only")
+.write("sites paired            : ", nrow(sg %||% data.frame()))
+if (!is.null(sg) && nrow(sg) > 0) {
+  .write("distinct grid cells     : ", length(unique(sg$grid_location_id)))
+  .write("median distance (km)    : ",
+         .val(stats::median(sg$grid_distance_km), digits = 3))
+  .write("max distance (km)       : ",
+         .val(max(sg$grid_distance_km), digits = 3))
+}
+
 .avail <- function(label, df) {
   n <- if (is.null(df)) 0L else nrow(df)
   .write(sprintf("%-26s %8d row(s)", paste0(label, ":"), n))
   if (n > 0 && "date" %in% names(df)) {
     rng <- range(df$date, na.rm = TRUE)
-    .write(sprintf("%-26s %s to %s",
-                   "", format(rng[1]), format(rng[2])))
+    .write(sprintf("%-26s %s to %s", "", format(rng[1]), format(rng[2])))
   }
 }
 
-.avail("vectors",      res$vectors)
-.avail("environment",  res$environment)
-.avail("resistance",   res$resistance)
-.avail("bionomics",    res$bionomics)
-.avail("cases",        res$cases)
-.avail("burden",       res$burden)
+.avail("vectors",          res$vectors)
+.avail("environment mean", res$environment)
+.avail("environment cells", res$environment_cells)
+.avail("resistance",       res$resistance)
+.avail("bionomics",        res$bionomics)
+.avail("cases",            res$cases)
+.avail("burden",           res$burden)
 
 .write("")
 .write("cases_available:         ", isTRUE(res$cases_available))
@@ -193,6 +199,12 @@ if (!is.null(res$locations) && nrow(res$locations) > 0) {
 if (!is.null(res$qa) && !is.null(res$qa$tables)) {
   .subsection("QA table inventory")
   .print_df(res$qa$tables)
+}
+if (!is.null(res$qa) && !is.null(res$qa$grid_scope)) {
+  .print_df(res$qa$grid_scope, caption = "\nGrid scope:")
+}
+if (!is.null(res$qa) && !is.null(res$qa$site_pairing)) {
+  .print_df(res$qa$site_pairing, caption = "\nSite pairing:")
 }
 
 # ---------------------------------------------------------------------------
@@ -224,27 +236,49 @@ vc <- res$vector_climate
 if (.has_error(vc)) {
   .write("error: ", .get_error(vc))
 } else if (is.list(vc)) {
+  .write("support:           ", .val(vc$support))
   .write("aggregation:       ", .val(vc$aggregation))
   .write("vector_col:        ", .val(vc$vector_col))
   .write("climate_variables: ", .val(vc$climate_variables))
   .write("group_cols:        ", .val(vc$group_cols))
   
-  s <- vc$summary
-  if (is.list(s)) {
-    .write("total_observations:", .val(s$total_observations))
-    .write("date_range:        ",
-           paste(format(s$date_range), collapse = " to "))
-    .write("mean_vector:       ", .val(s$mean_vector))
-    .write("max_vector:        ", .val(s$max_vector))
-    .write("n_groups:          ", .val(s$n_groups))
+  s <- vc$summary %||% list()
+  .write("total pairs:       ", .val(s$total_observations))
+  .write("spatial units:     ", .val(s$n_spatial_units))
+  .write("date range:        ",
+         paste(format(s$date_range), collapse = " to "))
+  .write("mean_vector:       ", .val(s$mean_vector))
+  .write("max_vector:        ", .val(s$max_vector))
+  .write("n_groups:          ", .val(s$n_groups))
+  .write("min_n:             ", .val(s$min_n))
+  .write("min_sites:         ", .val(s$min_sites))
+  .write("p-value basis:     ", .val(s$p_value_basis))
+  
+  # The verdict comes before any coefficient. A refused estimate printed
+  # underneath a table of numbers reads as a result.
+  .write("")
+  .write("estimable:         ", !isTRUE(vc$insufficient))
+  if (isTRUE(vc$insufficient)) {
+    .write("")
+    .write("  NO COEFFICIENT IS REPORTED FOR THIS STUDY.")
+    .write("  ", vc$insufficient_reason)
+    .write("")
   }
   
-  .print_df(vc$correlations,     caption = "\nPearson correlations:")
-  .print_df(vc$optimal_lags,     caption = "\noptimal lags (max r):")
-  .print_df(vc$lag_correlations, caption = "\nlag correlations (first 24 rows):",
-            max_rows = 24)
+  .print_df(vc$correlations,
+            caption = "\npooled correlations (support-labelled):")
+  .print_df(vc$site_summary,
+            caption = "\nper-cell summary (cells reaching min_n):")
+  .print_df(vc$optimal_lags,
+            caption = "\noptimal lags (max r, pooled):")
+  if (isTRUE(vc$insufficient)) {
+    .write("\nlag correlations:  (suppressed; see estimable above)")
+  } else {
+    .print_df(vc$lag_correlations,
+              caption = "\nlag correlations (first 24 rows):", max_rows = 24)
+  }
   .print_df(vc$by_group_correlations,
-            caption = "\nper-group correlations:")
+            caption = "\nper-group correlations (pooled support):")
 }
 
 # ---------------------------------------------------------------------------
@@ -281,7 +315,35 @@ if (.has_error(bs)) {
 }
 
 # ---------------------------------------------------------------------------
-# 7. Interventions
+# 7. Burden
+# ---------------------------------------------------------------------------
+
+.section("Disease burden  (query_burden)")
+
+bu <- res$burden
+if (is.null(bu) || !is.data.frame(bu) || nrow(bu) == 0) {
+  .write("(empty)")
+} else {
+  .write("rows:            ", nrow(bu))
+  .write("years:           ",
+         paste(range(bu$year, na.rm = TRUE), collapse = " - "))
+  .write("locations:       ", length(unique(bu$location_id)))
+  .write("diseases:        ", .val(unique(bu$disease_code)))
+  if ("location_class" %in% names(bu)) {
+    .write("location_class:  ", .val(unique(bu$location_class)))
+  }
+  .print_df(
+    bu |>
+      dplyr::group_by(.data$year) |>
+      dplyr::summarise(locations = dplyr::n(),
+                       mean_cases = mean(.data$cases_mean, na.rm = TRUE),
+                       .groups = "drop"),
+    caption = "\nby year:"
+  )
+}
+
+# ---------------------------------------------------------------------------
+# 8. Interventions
 # ---------------------------------------------------------------------------
 
 .section("Intervention summary  (analyze_intervention_summary)")
@@ -334,7 +396,7 @@ if (.has_error(ivv)) {
 }
 
 # ---------------------------------------------------------------------------
-# 8. Case seasonality
+# 9. Case seasonality
 # ---------------------------------------------------------------------------
 
 .section("Case seasonality  (analyze_seasonal)")
@@ -346,13 +408,9 @@ if (.has_error(se)) {
   .print_df(se$monthly, caption = "\nmonthly mean / sd / n:")
   .print_df(se$yoy,     caption = "\nyear-over-year (first 24 rows):",
             max_rows = 24)
-  
   if (is.null(se$decomposition)) {
     .write("decomposition:  (none)")
   } else {
-    # stats::decompose() returns an object of class "decomposed.ts" with
-    # slots x (the original ts), seasonal, trend, random, figure, type.
-    # The time series is $x, not $ts.
     freq <- tryCatch(frequency(se$decomposition$x), error = function(e) NA)
     .write("decomposition:  ", class(se$decomposition)[1],
            " (frequency = ", freq, ")")
@@ -360,7 +418,7 @@ if (.has_error(se)) {
 }
 
 # ---------------------------------------------------------------------------
-# 9. Figures written (paths only)
+# 10. Figures written (paths only)
 # ---------------------------------------------------------------------------
 
 .section("Figures written (paths only, not embedded)")
@@ -379,8 +437,7 @@ fig_fields <- c(
 for (f in fig_fields) {
   p <- res[[f]]
   .write(sprintf("%-28s %s", paste0(f, ":"),
-                 if (length(p) == 0) "(none)"
-                 else paste(p, collapse = ", ")))
+                 if (length(p) == 0) "(none)" else paste(p, collapse = ", ")))
 }
 
 # ---------------------------------------------------------------------------
@@ -391,4 +448,3 @@ for (f in fig_fields) {
 .rule()
 .write("End of summary")
 .rule()
-

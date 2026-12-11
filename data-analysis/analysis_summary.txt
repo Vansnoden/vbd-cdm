@@ -2,7 +2,7 @@
 ========================================================================
 Analysis summary
 ========================================================================
-Generated:  2026-12-10 13:36:01 EAT
+Generated:  2026-12-11 12:52:32 EAT
 Host:       void-ThinkPad-T460
 R version:  R version 4.5.2 (2025-10-31)
 Project:    /home/void/Documents/codes/vbd-cdm/data-analysis
@@ -31,10 +31,16 @@ Locations resolved:       960
    boundary admin3  260
        site admin3  640
 Grid locations resolved:  840
+
+-- Site to grid-cell pairing -----------------------------------------
+input location_class    : site and occurrence rows only
+candidate cells         : grid rows only
+sites paired            : 0
 vectors:                        128 row(s)
                            2015-01-01 to 2020-11-01
-environment:                   4018 row(s)
+environment mean:              4018 row(s)
                            2015-01-01 to 2025-12-31
+environment cells:                0 row(s)
 resistance:                     186 row(s)
                            2015-01-01 to 2020-11-01
 bionomics:                       82 row(s)
@@ -51,6 +57,12 @@ cases_n:                     0
          cases         0                      
        vectors       128 2015-01-01 2020-11-01
    environment      4018 2015-01-01 2025-12-31
+
+Grid scope:
+                             measure   n
+                 grid cells in scope 840
+   grid cells with a containing tier 840
+             grid cells with no tier   0
 
 ========================================================================
 Vector seasonality  (analyze_vector_seasonal)
@@ -105,22 +117,32 @@ year-over-year (first 24 rows):
 ========================================================================
 Vector-climate associations  (analyze_vector_climate)
 ========================================================================
+support:           (none)
 aggregation:       monthly
 vector_col:        count
 climate_variables: [2 values: t2m, tp]
 group_cols:        species_name
-total_observations:   34
-date_range:        2015-01-01 to 2020-11-01
+total pairs:          34
+spatial units:     (none)
+date range:        2015-01-01 to 2020-11-01
 mean_vector:        1613
 max_vector:        3.113e+04
 n_groups:              2
+min_n:             (none)
+min_sites:         (none)
+p-value basis:     (none)
 
-Pearson correlations:
+estimable:         TRUE
+
+pooled correlations (support-labelled):
    climate_variable        r      p  n ci_lower ci_upper  p_adj
                 t2m  0.02642 0.8821 34  -0.3146   0.3614 0.8821
                  tp -0.19962 0.2577 34  -0.5038   0.1486 0.5154
 
-optimal lags (max r):
+per-cell summary (cells reaching min_n):
+  (empty)
+
+optimal lags (max r, pooled):
    climate_variable lag      r      p  n ci_lower ci_upper
                 t2m   6 0.1161 0.5562 28  -0.2686   0.4689
                  tp   5 0.1724 0.3711 29  -0.2072   0.5069
@@ -142,7 +164,7 @@ lag correlations (first 24 rows):
                  tp   5  0.17243 0.3711 29  -0.2072   0.5069   0.9
                  tp   6 -0.08848 0.6543 28  -0.4468   0.2943   0.9
 
-per-group correlations:
+per-group correlations (pooled support):
         species_name climate_variable         r      p  n ci_lower ci_upper
    Anopheles gambiae              t2m  0.002077 0.9939 16  -0.4941   0.4973
    Anopheles gambiae               tp -0.272854 0.3066 16  -0.6770   0.2577
@@ -193,6 +215,11 @@ larval:
          value n  share
    borrow pits 8 0.6667
           pond 4 0.3333
+
+========================================================================
+Disease burden  (query_burden)
+========================================================================
+(empty)
 
 ========================================================================
 Intervention summary  (analyze_intervention_summary)

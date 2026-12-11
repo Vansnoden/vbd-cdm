@@ -549,12 +549,11 @@ query_environment <- function(cfg, location_ids = NULL) {
   )
 }
 
-#' Environment per grid cell, in long format.
+#' Environment per grid cell, long format, one row per cell-date-variable.
 #'
-#' The per-site counterpart to `query_environment()`: keeps `location_id` so a
-#' vector site can be paired with its own climate trace via
-#' `attach_grid_cells()`. Not wired into the pipeline — it exists so the
-#' per-site join has a query to draw on.
+#' The per-site counterpart to query_environment(): keeps location_id so a
+#' vector site can be paired with its own climate trace rather than with a
+#' spatial mean over every cell in scope.
 #'
 #' @export
 query_environment_cells <- function(cfg, location_ids = NULL) {
@@ -565,12 +564,12 @@ query_environment_cells <- function(cfg, location_ids = NULL) {
   params <- c(loc$params, as.list(cfg$env_variables), yf$params)
   
   sql <- glue::glue("
-    SELECT e.location_id AS location_id,
-           t.date        AS date,
-           t.year        AS year,
-           t.month       AS month,
-           e.variable    AS variable,
-           AVG(e.value)  AS value
+    SELECT e.location_id,
+           t.date,
+           t.year,
+           t.month,
+           e.variable,
+           AVG(e.value) AS value
     FROM fact_environment e
     JOIN dim_time t ON e.date_id = t.date_id
     WHERE 1=1
@@ -581,8 +580,52 @@ query_environment_cells <- function(cfg, location_ids = NULL) {
     ORDER BY e.location_id, t.date
   ")
   df <- cdm_query_cfg(cfg, sql, params)
-  if (nrow(df)) df$date <- as.Date(df$date)
+  
+  if (nrow(df) == 0) {
+    cli::cli_abort(c(
+      "query_environment_cells() returned no rows.",
+      "i" = paste0("env_variables = ", .fmt_vals(cfg$env_variables)),
+      "i" = paste0(length(location_ids), " grid location(s) in scope."),
+      "i" = "Check: SELECT variable, COUNT(*) FROM fact_environment GROUP BY variable;"
+    ))
+  }
+  df$date <- as.Date(df$date)
+  
+  present <- sort(unique(df$variable))
+  missing <- setdiff(cfg$env_variables, present)
+  if (length(missing) > 0) {
+    cli::cli_abort(c(
+      "query_environment_cells(): no rows for some requested variables.",
+      "!" = paste0("Missing:  ", .fmt_vals(missing)),
+      "i" = paste0("Present:  ", .fmt_vals(present)),
+      "i" = "Adjust `env_variables` in config.yml."
+    ))
+  }
   df
+}
+
+#' Centroids and classes for a set of locations
+#'
+#' Feeds assign_site_grid(). Returns location_class so the caller can split
+#' sampling sites from grid cells without a second query.
+#'
+#' @export
+query_location_centroids <- function(cfg, location_ids = NULL) {
+  backend <- cdm_backend(cfg$db_path, cfg$db_url)
+  loc <- .loc_clause(location_ids, alias = "l", backend = backend)
+  sql <- glue::glue("
+    SELECT l.location_id,
+           l.name,
+           COALESCE(l.location_class, '') AS location_class,
+           l.admin_level,
+           l.centroid_lat,
+           l.centroid_lon
+    FROM dim_location l
+    WHERE l.centroid_lat IS NOT NULL AND l.centroid_lon IS NOT NULL
+      {loc$sql}
+    ORDER BY l.location_id
+  ")
+  cdm_query_cfg(cfg, sql, loc$params)
 }
 
 # ---------------------------------------------------------------------------
@@ -721,6 +764,12 @@ query_bionomics <- function(cfg, location_ids = NULL) {
 # Burden
 # ---------------------------------------------------------------------------
 
+#' Yearly burden on every location in scope, grid cells included.
+#'
+#' fact_disease_burden is stored on grid cells only, so the caller must pass
+#' the grid set as well as the boundary/site set. Passing locations alone
+#' returns zero rows and is the mistake this diagnosis exists to name.
+#'
 #' @export
 query_burden <- function(cfg, location_ids = NULL) {
   backend <- cdm_backend(cfg$db_path, cfg$db_url)
@@ -731,14 +780,17 @@ query_burden <- function(cfg, location_ids = NULL) {
   params <- c(yf$params, df_$params)
   
   sql <- glue::glue("
-    SELECT b.year,
+    SELECT b.location_id,
+           COALESCE(l.location_class, '') AS location_class,
+           l.admin_level                  AS admin_level,
+           l.name                         AS location_name,
+           b.year,
+           b.disease_code,
+           d.disease_name,
            b.incidence_rate,
            b.prevalence_rate,
            b.mortality_rate,
-           b.cases_mean,
-           d.disease_name,
-           d.disease_code,
-           l.name AS location_name
+           b.cases_mean
     FROM fact_disease_burden b
     JOIN dim_disease  d ON b.disease_code = d.disease_code
     LEFT JOIN dim_location l ON b.location_id = l.location_id
@@ -746,9 +798,44 @@ query_burden <- function(cfg, location_ids = NULL) {
       {loc$sql}
       {yf$sql}
       {df_$sql}
-    ORDER BY b.year
+    ORDER BY b.year, b.location_id
   ")
-  cdm_query_cfg(cfg, sql, params)
+  out <- cdm_query_cfg(cfg, sql, params)
+  
+  if (nrow(out) > 0) return(out)
+  
+  n_total <- .scalar_count(
+    "SELECT COUNT(*) AS n FROM fact_disease_burden", cfg$db_path, cfg$db_url)
+  n_grid <- .scalar_count(paste0(
+    "SELECT COUNT(*) AS n FROM fact_disease_burden b ",
+    "JOIN dim_location l ON b.location_id = l.location_id ",
+    "WHERE l.location_class = 'grid'"), cfg$db_path, cfg$db_url)
+  n_years <- .scalar_count(paste0(
+    "SELECT COUNT(DISTINCT year) AS n FROM fact_disease_burden"),
+    cfg$db_path, cfg$db_url)
+  
+  cause <- if (n_total == 0) {
+    paste0(
+      "fact_disease_case expansion is disabled, so this table holds no rows. ",
+      "Modelled burden lives in fact_disease_burden; check that the ETL wrote it: ",
+      "SELECT COUNT(*) FROM fact_disease_burden;"
+    )
+  } else if (n_grid == n_total && length(location_ids) > 0) {
+    paste0(
+      "All ", n_total, " burden row(s) sit on class 'grid'. The location set ",
+      "passed in holds ", length(location_ids), " row(s), and none is a grid ",
+      "cell. Pass grid_locations$location_id as well: ",
+      "query_burden(cfg, c(locations$location_id, grid_locations$location_id))."
+    )
+  } else {
+    paste0(
+      n_total, " burden row(s) exist across ", n_years, " year(s), but none ",
+      "falls in this location and year window. Widen `study_area` or the year ",
+      "range; `diseases` may also have filtered everything out."
+    )
+  }
+  
+  cli::cli_abort(c("query_burden() returned no rows.", "x" = cause))
 }
 
 # ---------------------------------------------------------------------------

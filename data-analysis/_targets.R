@@ -6,8 +6,8 @@
 #   1. Vectors (species, abundance, seasonality, climate response)
 #   2. Vector biology (bionomics, insecticide resistance)
 #   3. Vector infection status (pathogen carriage)
-#   4. Environment (climate drivers) — feeds (1) and (2)
-#   5. Cases / burden — contextual; may be empty and should not block.
+#   4. Environment (climate drivers) - feeds (1) and (2)
+#   5. Cases / burden - contextual; may be empty and should not block.
 
 library(targets)
 library(tarchetypes)
@@ -86,6 +86,13 @@ cfg <- new_analysis_config(
   }
 )
 
+# Test-size policy. Kept outside cfg so a threshold change invalidates the
+# analysis targets only, not the extraction queries.
+vc_opts <- list(
+  min_n                = as.integer(read_cfg_opt("vector_climate_min_n", 24L)),
+  min_sites            = as.integer(read_cfg_opt("vector_climate_min_sites", 3L)),
+  max_grid_distance_km = as.numeric(read_cfg_opt("grid_match_max_distance_km", 10))
+)
 
 # ---------------------------------------------------------------------------
 # Output directories
@@ -123,8 +130,7 @@ list(
     )
   ),
   
-  # The grid cells over the same area, from the same walk. The environment
-  # query reads this set; nothing else does.
+  # The grid cells over the same area, from the same walk.
   tar_target(
     grid_locations,
     resolve_grid_location_ids(
@@ -136,12 +142,69 @@ list(
     )
   ),
   
+  # Centroids for both classes in one query, so the spatial join cannot
+  # disagree with the resolvers about which rows are which.
+  tar_target(
+    location_centroids,
+    query_location_centroids(
+      cfg, unique(c(locations$location_id, grid_locations$location_id)))
+  ),
+  
+  # Site to grid-cell pairing. Candidate cells come from the grid class only,
+  # so a sampling site can never be paired with a county centroid.
+  tar_target(
+    site_grid,
+    assign_site_grid(
+      sites = dplyr::filter(location_centroids,
+                            .data$location_class %in% c("site", "occurrence")),
+      grid_cells = dplyr::filter(location_centroids,
+                                 .data$location_class == "grid"),
+      max_distance_km = vc_opts$max_grid_distance_km
+    )
+  ),
+  
+  # An empty pairing is a scope error, not a null result: without it the
+  # climate analysis silently falls back to the spatial mean.
+  tar_target(
+    site_grid_validated,
+    {
+      if (nrow(site_grid) == 0) {
+        cli::cli_abort(c(
+          "assign_site_grid() paired no sampling site with a grid cell.",
+          "i" = paste0(nrow(location_centroids), " centroid(s) were available; ",
+                       "classes present: ",
+                       paste(unique(location_centroids$location_class),
+                             collapse = ", ")),
+          "i" = paste0("Radius = ", vc_opts$max_grid_distance_km,
+                       " km. Raise `grid_match_max_distance_km` if the sites ",
+                       "are genuinely sparse.")
+        ))
+      }
+      site_grid
+    }
+  ),
+  
+  tar_target(
+    site_grid_summary,
+    summarise_site_grid(site_grid_validated)
+  ),
+  
   tar_target(
     vectors,
     query_vectors(cfg, locations$location_id,
                   species_filter = cfg$species_filter)
   ),
   
+  # Climate is fetched only for the cells that host a sampling site. Asking
+  # for all 849 grid cells over 2015-2025 is several million rows for a join
+  # that can only use the cells a site actually sits in.
+  tar_target(
+    environment_cells,
+    query_environment_cells(cfg, unique(site_grid_validated$grid_location_id))
+  ),
+  
+  # Spatial mean over every grid cell in scope. Not used for inference; kept
+  # for the QA table and the labelled descriptive.
   tar_target(
     environment,
     query_environment(cfg, grid_locations$location_id)
@@ -162,9 +225,11 @@ list(
     query_cases(cfg, locations$location_id)
   ),
   
+  # fact_disease_burden is stored on grid cells only. Passing locations alone
+  # returns zero rows and is the mistake this target exists to prevent.
   tar_target(
     burden,
-    query_burden(cfg, locations$location_id)
+    query_burden(cfg, c(locations$location_id, grid_locations$location_id))
   ),
   
   tar_target(
@@ -180,10 +245,9 @@ list(
     vectors_validated,
     {
       if (nrow(vectors) == 0) {
-        loc_str <- paste(locations$location_id, collapse = ", ")
         cli::cli_abort(c(
           "query_vectors() returned 0 rows.",
-          "i" = "Locations: {loc_str}",
+          "i" = "Locations: {paste(locations$location_id, collapse = ', ')}",
           "i" = "species_filter = {paste(cfg$species_filter, collapse = ', ')}"
         ))
       }
@@ -195,10 +259,9 @@ list(
     environment_validated,
     {
       if (nrow(environment) == 0) {
-        loc_str <- paste(grid_locations$location_id, collapse = ", ")
         cli::cli_abort(c(
           "query_environment() returned 0 rows.",
-          "i" = "Grid locations: {loc_str}",
+          "i" = "Grid locations: {paste(grid_locations$location_id, collapse = ', ')}",
           "i" = "env_variables = {paste(cfg$env_variables, collapse = ', ')}"
         ))
       }
@@ -218,7 +281,7 @@ list(
         cli::cli_warn(c(
           "query_cases() returned 0 rows.",
           "i" = "Vector-centred analyses will continue.",
-          "i" = "Set `include_estimated_cases: true` in config.yml to include modelled burden."
+          "i" = "Set `include_estimated_cases: true` to include modelled burden."
         ))
       }
       cases
@@ -233,7 +296,7 @@ list(
     qa,
     summarize_available_data(
       cases_validated, vectors_validated, environment_validated,
-      locations, cfg, grid_locations
+      locations, cfg, grid_locations, site_grid_summary
     )
   ),
   
@@ -250,12 +313,14 @@ list(
     vector_climate,
     analyze_vector_climate(
       vectors           = vectors_validated,
-      environment       = environment_validated,
+      environment_cells = environment_cells,
+      site_grid         = site_grid_validated,
       climate_variables = cfg$env_variables,
       group_cols        = c("species_name"),
       aggregation       = "monthly",
       max_lag           = cfg$max_lag_months,
-      min_n             = 5L,
+      min_n             = vc_opts$min_n,
+      min_sites         = vc_opts$min_sites,
       fdr_correct       = TRUE
     )
   ),
@@ -373,34 +438,39 @@ list(
   tar_target(
     analysis_results,
     list(
-      cfg                 = cfg,
-      locations           = locations,
-      grid_locations      = grid_locations,
-      vectors             = vectors_validated,
-      environment         = environment_validated,
-      resistance          = resistance,
-      bionomics           = bionomics,
-      vector_seasonal     = vector_seasonal,
-      vector_climate      = vector_climate,
-      resistance_summary  = resistance_summary,
-      bionomics_summary   = bionomics_summary,
-      intervention_summary = intervention_summary,
-      intervention_burden  = intervention_burden,
-      intervention_vector  = intervention_vector,
-      cases               = cases_validated,
-      cases_available     = cases_available,
-      cases_n             = dplyr::n_distinct(cases_validated$date),
-      burden              = burden,
-      seasonal            = seasonal,
-      qa                  = qa,
-      fig_vector_seasonal = fig_vector_seasonal,
-      fig_vector_climate  = fig_vector_climate,
-      fig_resistance      = fig_resistance,
-      fig_bionomics       = fig_bionomics,
+      cfg                      = cfg,
+      vc_opts                  = vc_opts,
+      locations                = locations,
+      grid_locations           = grid_locations,
+      location_centroids       = location_centroids,
+      site_grid                = site_grid_validated,
+      site_grid_summary        = site_grid_summary,
+      vectors                  = vectors_validated,
+      environment_cells        = environment_cells,
+      environment              = environment_validated,
+      resistance               = resistance,
+      bionomics                = bionomics,
+      vector_seasonal          = vector_seasonal,
+      vector_climate           = vector_climate,
+      resistance_summary       = resistance_summary,
+      bionomics_summary        = bionomics_summary,
+      intervention_summary     = intervention_summary,
+      intervention_burden      = intervention_burden,
+      intervention_vector      = intervention_vector,
+      cases                    = cases_validated,
+      cases_available          = cases_available,
+      cases_n                  = dplyr::n_distinct(cases_validated$date),
+      burden                   = burden,
+      seasonal                 = seasonal,
+      qa                       = qa,
+      fig_vector_seasonal      = fig_vector_seasonal,
+      fig_vector_climate       = fig_vector_climate,
+      fig_resistance           = fig_resistance,
+      fig_bionomics            = fig_bionomics,
       fig_intervention_summary = fig_intervention_summary,
       fig_intervention_burden  = fig_intervention_burden,
       fig_intervention_vector  = fig_intervention_vector,
-      fig_seasonal        = fig_seasonal
+      fig_seasonal             = fig_seasonal
     )
   ),
   
