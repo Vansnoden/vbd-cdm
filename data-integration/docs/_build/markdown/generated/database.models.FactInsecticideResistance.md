@@ -24,6 +24,7 @@ for example, any mapped columns or relationships.
 
 | [`concentration`](#database.models.FactInsecticideResistance.concentration)               |    |
 |-------------------------------------------------------------------------------------------|----|
+| [`concentration_unit`](#database.models.FactInsecticideResistance.concentration_unit)     |    |
 | [`date_id`](#database.models.FactInsecticideResistance.date_id)                           |    |
 | [`exposure_time`](#database.models.FactInsecticideResistance.exposure_time)               |    |
 | [`insecticide`](#database.models.FactInsecticideResistance.insecticide)                   |    |
@@ -70,6 +71,8 @@ for example, any mapped columns or relationships.
 #### source_code
 
 #### concentration
+
+#### concentration_unit
 
 #### exposure_time
 

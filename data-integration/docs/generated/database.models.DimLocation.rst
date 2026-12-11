@@ -29,6 +29,7 @@
       ~DimLocation.concept_id
       ~DimLocation.country_code
       ~DimLocation.country_name
+      ~DimLocation.location_class
       ~DimLocation.location_code
       ~DimLocation.location_id
       ~DimLocation.metadata

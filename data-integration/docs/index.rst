@@ -22,8 +22,6 @@ VBD CDM - Data Integration
    :caption: Reference
 
    utilities
-   generated/database
-   generated/etl
 
 Indices and tables
 ------------------

@@ -133,6 +133,41 @@ Determinism is a contract, not a preference:
 * the candidates JSON is serialised with `sort_keys=True` and fixed separators,
   so two runs produce byte-identical evidence.
 
+### Known limitation: the alias rung has never fired for IDOMAL
+
+The alias rung compares a probe against `extra.synonyms`. The IDOMAL builder
+populates that list from the OBO `synonym` stanza, and it stores the **raw
+serialisation** rather than the term:
+
+```text
+Synonym('Malignant tertian malaria', scope='EXACT')
+```
+
+A probe of `"Malignant tertian malaria"` therefore fails an exact comparison
+and also fails the normalised comparison, because the normaliser does not strip
+the `Synonym(...)` wrapper. The rung is implemented and correct; the data it
+reads is malformed for its purpose.
+
+Two consequences, both verified against the evaluated build:
+
+* No disease name resolved through the alias rung. The two
+  species-qualified malaria names in that build
+  (`Malaria (P. falciparum)`, `Malaria (P. vivax)`) both came back
+  `unresolved` even though `IDOMAL:0000191` and `IDOMAL:0000192` exist in
+  the loaded vocabulary.
+* A synonym-hostile pack is invisible until somebody inspects a decision. The
+  counts look healthy because the exact and normalised rungs carry almost every
+  match.
+
+The repair is a rewrite of the stored synonym strings into plain terms, performed
+once against `dim_concept.extra` or at build time in the CSVs.
+`scripts/fix_synonyms.py` implements the rewrite and has been dry-run tested; it
+is **not** applied to the evaluated build, so the evaluated state is the
+pre-repair state and the two disease misses stand.
+
+Anything that consumes `extra.synonyms` should assume it may hold a serialised
+wrapper rather than a term, and either strip it or refuse the row.
+
 ## The four decisions
 
 | Decision        | Meaning                                                                                                                                                      |
@@ -155,7 +190,7 @@ apply the concept  <=>  resolution.decision == "auto_accepted"
 
 Two tables, two jobs. They are not duplicates.
 
-### `fact_concept_map` — the **current** state
+### `fact_concept_map` — the current state
 
 One row per `(source_table, source_column, source_value)`. Holds the decision
 that is in force now, with its provenance:
@@ -173,7 +208,7 @@ Only `auto_accepted` resolutions appear here. A withheld decision has no
 applied concept, so a projection row claiming one would be a false statement
 about the database’s state; the evidence stays in the ledger.
 
-### `fact_resolution_log` — the **append-only** ledger
+### `fact_resolution_log` — the append-only ledger
 
 One row per `(source_table, source_column, source_value, run_id)`, for **every**
 resolution including `unresolved` and `needs_review`. Writing is
@@ -186,6 +221,12 @@ SQL treats `NULL``s as distinct, so a nullable run id would silently permit
 duplicate witnesses of one decision. There is deliberately no foreign key to
 ``dim_vocabulary`: the ledger must survive a vocabulary row being re-versioned
 or deleted, and it records resolutions against packs that may not be loaded yet.
+
+One caveat on the `candidates` column: in the evaluated build it is empty for
+every row, because the resolver’s ranked candidate list is not currently
+persisted by the writer. The column, its type and its JSON shape are correct; the
+population is not. Read the ledger as a record of decisions taken, not yet as a
+record of the evidence behind them.
 
 ### A human review is protected
 
@@ -207,17 +248,6 @@ FROM fact_resolution_log
 WHERE run_id = :run_id
   AND decision <> 'auto_accepted'
 ORDER BY source_column, match_score DESC;
-```
-
-The candidate the resolver leaned towards, with scores:
-
-```default
-SELECT source_value, j.value ->> 'code'   AS concept_code,
-                   j.value ->> 'name'   AS concept_name,
-                   j.value ->> 'score'  AS score
-FROM fact_resolution_log, json_each(candidates) AS j
-WHERE source_column = 'species_name' AND decision = 'needs_review'
-ORDER BY score DESC;
 ```
 
 To **approve** a decision, write the human verdict *and* its author. A verdict
@@ -271,6 +301,11 @@ survey sites and grid cells; a concept-driven rename would overwrite a site’s 
 name with its district’s and destroy the identity the site exists to carry. A
 location’s name is its own; its boundary membership is `standard_code`.
 
+The same principle governs `dim_location.location_class` and
+`dim_location.admin_level`: neither is a vocabulary field, and no pack may
+govern them. Class and tier are assigned by the consolidation phases described in
+[ETL pipeline](etl.md), not by a concept match.
+
 ## Normalisers
 
 `utilities.vocabulary.normalizers` is the only definition of these functions;
@@ -288,6 +323,9 @@ A manifest names a chain by id (`normalizer_chain: [generic, species_canon]`);
 first match — a vocabulary whose `concept_norm` cannot be computed must not be
 loaded, because a wrong normalised key silently widens the L2 rung for as long as
 the row lives.
+
+Note that no normaliser strips an OBO serialisation wrapper. That is why the alias
+rung is inert for IDOMAL as shipped; see the limitation above.
 
 ## Manifest keys
 
@@ -313,8 +351,8 @@ Optional, with the value used when absent:
 | `applies_when`          | `{}`      | Only `countries`, `admin_level` and `sample_regex` are understood;<br/>anything else is a load error, not a silently ignored predicate.                                                                                                                                                                                      |
 | `canonical_rule`        | `null`    | Comma-separated predicates. `never_collapse_hybrids` withholds a fuzzy<br/>match; `require_spatial_or_human` currently withholds everything;<br/>`prefer_genus_prefix` only biases which row is kept canonical. An<br/>unimplemented token makes every value it governs *not* auto-applied, and<br/>says so once in the log. |
 | `layers`                | `()`      | `[{level, layer, gid_column, name_columns}, …]`. Unknown keys inside an<br/>entry are a load error: a typo there means reading the wrong column and<br/>silently mis-parenting a district.                                                                                                                                   |
-| `admin_level_map`       | `{}`      | Integer boundary level to `dim_location.admin_level`. Declaring one<br/>without the other, or leaving a level unmapped, is a load error.                                                                                                                                                                                     |
-| `grid_level`            | `null`    | The `admin_level` value that marks a synthetic grid cell.                                                                                                                                                                                                                                                                    |
+| `admin_level_map`       | `{}`      | Integer boundary level to `dim_location.admin_level`. Declaring one<br/>without the other, or leaving a level unmapped, is a load error. This maps<br/>a boundary layer to a **tier**; it has nothing to say about<br/>`location_class`, which no pack governs.                                                              |
+| `grid_level`            | `null`    | The tier that a synthetic grid cell is attached to. A grid cell still<br/>carries `location_class = 'grid'`; the pack declares where in the tree it<br/>hangs, not what kind of row it is.                                                                                                                                   |
 | `resistance_thresholds` | `null`    | `{susceptible: <pct>, suspected: <pct>}`, each in `[0, 100]`, with<br/>`suspected <= susceptible`.                                                                                                                                                                                                                           |
 
 Loading is all-or-nothing: a duplicate `pack_id`, a rank collision, or a
@@ -368,18 +406,23 @@ notice was to read the CSV. A path passed where an identity belongs is rejected
 explicitly. An empty build raises rather than writing a header-only CSV: a
 vocabulary with no concepts resolves nothing and reports success.
 
+The OBO builder is also where the `Synonym(...)` defect originates. It writes
+the stanza’s raw value into the `synonyms` column; a build that extracted the
+term inside the quotes would make the alias rung work. Fixing the builder is the
+better repair, and the one the CSV shape below assumes.
+
 The CSV shape both builders agree on:
 
-| Column                         | Notes                                                                                                                    |
-|--------------------------------|--------------------------------------------------------------------------------------------------------------------------|
-| `concept_code`                 | Required. e.g. `GID_2_KEN.3_1`, `IDOMAL:0000657`, an NCBI taxid.                                                         |
-| `concept_name`                 | Required. The preferred label.                                                                                           |
-| `concept_class`                | Optional. `admin2`, `genus`, `species`, a namespace.                                                                     |
-| `parent_code`                  | Optional. Hierarchy.                                                                                                     |
-| `synonyms`                     | Optional, pipe-delimited (`"malaria|falciparum malaria"`). Read into<br/>`extra.synonyms` and matched by the alias rung. |
-| `definition`                   | Optional. Read into `extra.definition`.                                                                                  |
-| `centroid_lat`, `centroid_lon` | Optional. GADM emits them; read into `extra`.                                                                            |
-| `rank`, `rank_weight`          | Optional. The vocabulary’s own tie-break between two concepts sharing a<br/>name; read into `extra.rank`.                |
+| Column                         | Notes                                                                                                                                                                                                 |
+|--------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `concept_code`                 | Required. e.g. `GID_2_KEN.3_1`, `IDOMAL:0000657`, an NCBI taxid.                                                                                                                                      |
+| `concept_name`                 | Required. The preferred label.                                                                                                                                                                        |
+| `concept_class`                | Optional. `admin2`, `genus`, `species`, a namespace.                                                                                                                                                  |
+| `parent_code`                  | Optional. Hierarchy.                                                                                                                                                                                  |
+| `synonyms`                     | Optional, pipe-delimited (`"malaria|falciparum malaria"`). Read into<br/>`extra.synonyms` and matched by the alias rung. **Must be plain terms**;<br/>an OBO serialisation here makes the rung inert. |
+| `definition`                   | Optional. Read into `extra.definition`.                                                                                                                                                               |
+| `centroid_lat`, `centroid_lon` | Optional. GADM emits them; read into `extra`.                                                                                                                                                         |
+| `rank`, `rank_weight`          | Optional. The vocabulary’s own tie-break between two concepts sharing a<br/>name; read into `extra.rank`.                                                                                             |
 
 `vocabulary_id` in the CSV is ignored on load. The pack is the only source of
 identity, version, pack id, release and domain, because a vocabulary loaded under
@@ -453,6 +496,18 @@ the log:
 A third, quieter cause: concepts stored under an unversioned id. The log names the
 count and says to re-load through
 `VocabularyLoader.load_csv(csv, registry.get(pack_id))`.
+
+**A synonym that obviously exists does not match.** Inspect the stored value:
+
+```default
+SELECT json_extract(extra, '$.synonyms')
+FROM dim_concept
+WHERE vocabulary_id = 'idomal@2024-05' AND concept_code = 'IDOMAL:0000191';
+```
+
+If the result is a list of strings starting `Synonym(`, the builder wrote the
+OBO stanza rather than the term and the alias rung cannot fire. See the limitation
+above.
 
 **\`\`fact_concept_map\`\` is empty but \`\`dim_concept\`\` has rows.** No pack claims the
 field. `alignment_report` lists every ungoverned field with its distinct count.

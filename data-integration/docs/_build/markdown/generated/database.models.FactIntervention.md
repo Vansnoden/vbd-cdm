@@ -51,10 +51,6 @@ for example, any mapped columns or relationships.
 
 #### source_code
 
-#### intervention_type
-
-#### coverage
-
 #### location
 
 #### start_date
@@ -64,6 +60,10 @@ for example, any mapped columns or relationships.
 #### target_disease
 
 #### source
+
+#### intervention_type
+
+#### coverage
 
 #### \_\_init_\_(\*\*kwargs)
 

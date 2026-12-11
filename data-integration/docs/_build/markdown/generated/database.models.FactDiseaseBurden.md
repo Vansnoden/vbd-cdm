@@ -51,6 +51,12 @@ for example, any mapped columns or relationships.
 
 #### source_code
 
+#### location
+
+#### disease
+
+#### source
+
 #### incidence_rate
 
 #### prevalence_rate
@@ -58,12 +64,6 @@ for example, any mapped columns or relationships.
 #### mortality_rate
 
 #### cases_mean
-
-#### location
-
-#### disease
-
-#### source
 
 #### \_\_init_\_(\*\*kwargs)
 

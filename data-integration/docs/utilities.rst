@@ -37,17 +37,15 @@ boundary file is configured: the row's centroid fell outside it.
 
    utilities.consolidation.DataConsolidator
    utilities.consolidation.enrich_location_dataframe
-   utilities.consolidation.normalize_location_classes
-   utilities.consolidation.normalize_admin_levels
    utilities.consolidation.run_consolidation
 
-``normalize_location_classes`` and ``normalize_admin_levels`` are separate because
-they answer different questions and have different inputs.
-``normalize_location_classes`` classifies a row's own geometry and provenance into
-``boundary``, ``grid``, ``site`` or ``occurrence``. ``normalize_admin_levels``
-derives the containing tier from the parent chain, so a row with no parent keeps a
-null ``admin_level`` and is recognisable as unplaceable. Neither reads a
-vocabulary.
+The class and tier assignment described in :doc:`etl` stage A6b is a phase
+inside ``DataConsolidator.consolidate_all``, not a module-level function, and
+carries no separate documentation page. The distinction it enforces is stated in
+:doc:`cdm_contract` §5.2: ``location_class`` records what a row *is* (boundary,
+grid, site, occurrence), ``admin_level`` records which tier *contains* it, and a
+row that resolves no boundary keeps a null ``admin_level`` so that an unplaceable
+location is recognisable.
 
 ``utilities.data_transform_library``
 ------------------------------------
@@ -131,9 +129,7 @@ Memory
 
 The script streams with ``pd.read_sql_query(..., chunksize=N)`` and writes
 each chunk to the output file before reading the next. Peak memory is one
-chunk plus a file handle, independent of database size. The old
-read-everything-then-concat pattern held the entire export in memory twice
-at peak; it has been replaced.
+chunk plus a file handle, independent of database size.
 
 Header discovery for the single-CSV mode is done with a ``LIMIT 0`` read on
 each fact query, which fetches zero rows but returns the correct column

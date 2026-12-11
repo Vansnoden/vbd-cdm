@@ -24,6 +24,7 @@
    .. autosummary::
    
       ~FactInsecticideResistance.concentration
+      ~FactInsecticideResistance.concentration_unit
       ~FactInsecticideResistance.date_id
       ~FactInsecticideResistance.exposure_time
       ~FactInsecticideResistance.insecticide

@@ -1,16 +1,4 @@
-## mapping.rst
-
-```
-``
-```
-
-```
-`
-```
-
-rst
-Mapping CSV format
-==================
+# Mapping CSV format
 
 A mapping declares how one source DataFrame becomes one or more CDM tables. It has
 exactly nine columns:
@@ -40,11 +28,11 @@ together. `etl.transformers.mapping_transformer.MappingTransformer` builds one
 > * [Dimension FK lookups](#dimension-fk-lookups)
 > * [The `resolve` transform](#the-resolve-transform)
 > * [Multi-table mappings](#multi-table-mappings)
-> * [Inline `columns:` instead of a CSV](#inline-columns-instead-of-a-csv)
+> * [Inline columns instead of a CSV](#inline-columns-instead-of-a-csv)
 > * [Deprecated lookup](#deprecated-lookup)
 > * [Debugging a mapping](#debugging-a-mapping)
 
-# How the file is read
+## How the file is read
 
 `MappingTransformer` is constructed in exactly one of two ways, never both:
 
@@ -68,7 +56,7 @@ The frame is then normalised once, before anything reads it:
   `bool("False")` is `True`, so a string column here would silently make every
   optional column required.
 
-# Validation happens now, not on row 1
+## Validation happens now, not on row 1
 
 Four checks run at construction, each naming the offending row:
 
@@ -94,7 +82,7 @@ fallback and no source column is a legitimate constant (GBIF’s
 
 <a id="mapping-required"></a>
 
-# Required semantics
+## Required semantics
 
 `required = True` is enforced twice, and both are write-time rather than
 read-time:
@@ -121,7 +109,7 @@ Two consequences follow:
 
 <a id="mapping-transforms"></a>
 
-# Transform reference
+## Transform reference
 
 `transform` is matched case-insensitively after stripping. An unrecognised name
 logs `Unknown transform type` and passes the value through unchanged.
@@ -140,7 +128,9 @@ logs `Unknown transform type` and passes the value through unchanged.
 | `coalesce`        | `columns`, `default`, `treat_as_null`                                                                                                              | The first non-null among the named columns. Zero **is** a value; only<br/>`NULL`, NaN/NaT and the null tokens are skipped. For a source that stores<br/>one quantity in two mutually exclusive columns (IRMapper’s `Concentration<br/>(%)` for WHO tube versus `Concentration (µg)` for CDC bottle).                                            |
 | `derive_category` | `rules`, `default`, `treat_as_null`                                                                                                                | Rule-based label. Rules are evaluated top to bottom and the first whose<br/>conditions **all** hold wins. See below.                                                                                                                                                                                                                            |
 
-## `derive_category` rule shape
+<a id="mapping-rules"></a>
+
+### `derive_category` rule shape
 
 ```default
 {"rules": [
@@ -164,7 +154,7 @@ built-in `""`, `NA`, `N/A`, `NONE`, `NULL`, `NAN`, `NR`, `-`.
 
 <a id="mapping-lookups"></a>
 
-# Dimension FK lookups
+## Dimension FK lookups
 
 `map` with a `ref` of the form `<table>.<column>` resolves a foreign key:
 
@@ -174,7 +164,7 @@ fact_vector_observation,location_id,site_code,map,"{""ref"": ""dim_location.loca
 fact_vector_observation,vector_code,species,map,"{""ref"": ""dim_vector.vector_code""}",true,,,
 ```
 
-## How the lookup works
+### How the lookup works
 
 The lookup goes through `etl.transformers.dimension_index.DimensionKeyIndex`,
 one index per `(table, field)` pair for the whole pass:
@@ -206,7 +196,7 @@ natural key, or an identifier fails `require_identifier` — the failure is cach
 and logged **once**, and every ref into that table resolves to `NULL` for the rest
 of the pass, rather than once per row.
 
-## Ref on the code, not the label
+### Ref on the code, not the label
 
 `dim_location.location_code` is a row’s own identity: the ingest mappings write the
 source’s site code, and the raster and site mappings write `"<name>/<lat>/<lon>"`.
@@ -216,7 +206,7 @@ sites the same name (same-name groups are reported, never merged), and boundary
 labelling may rewrite a name from the polygon a row sits in. Identity is the code;
 boundary membership is `standard_code`.
 
-## Composite lookups
+### Composite lookups
 
 When the source has no single-column match, build one from several:
 
@@ -230,7 +220,7 @@ fact_vector_observation,location_id,,map,"{""ref"": ""dim_location.name"", ""col
 `dim_location.name` in the same composite form; if it did not, the lookup misses
 and says so.
 
-## Literal tables
+### Literal tables
 
 `map` without a `ref` is a plain lookup with an optional default. Every key
 other than `default` is part of the table; the cell is compared as `str(value)`:
@@ -250,7 +240,7 @@ or use `resolve`.
 
 <a id="mapping-resolve"></a>
 
-# The `resolve` transform
+## The `resolve` transform
 
 `resolve` is the mapping-level entry point to the concept ladder:
 
@@ -292,7 +282,7 @@ So `resolve` is for a value you want standardised *at ingest time* — giving
 `dim_vector.species_name` its canonical label before the merge pass groups rows,
 say — not for producing the audit trail.
 
-# Multi-table mappings
+## Multi-table mappings
 
 One file can declare dimensions and facts in a single pass, because the same source
 DataFrame feeds every mapping row:
@@ -316,8 +306,8 @@ fact_vector_observation,count,count,cast,"{""type"": ""int""}",false,,,
 different filters, and loads the dimensions in between:
 
 ```text
-chunk ──▶ transform(target_filter=DIMENSION_TABLES) ──▶ load_dimensions()
-      ──▶ transform(target_filter=FACT_TABLES)      ──▶ load_facts()
+chunk --> transform(target_filter=DIMENSION_TABLES) --> load_dimensions()
+      --> transform(target_filter=FACT_TABLES)      --> load_facts()
 ```
 
 That ordering is what guarantees an FK target exists before the fact insert. It is
@@ -343,7 +333,7 @@ A target table with no mapping rows produces no DataFrame and is simply absent f
 the result. A frame that is entirely null is dropped (`dropna(how="all")`), so an
 optional block of the mapping costs nothing when the source does not populate it.
 
-## Performance note
+### Performance note
 
 The `(table, field)` index cache lives on the transformer instance, and one
 transformer is built per pass per chunk. A chunked raster source therefore re-seeds
@@ -352,7 +342,7 @@ ORDER BY` per dimension per chunk — cheap next to the fact batch it precedes, 
 it is why the log shows the same “seeded dim_location” line repeatedly on a chunked
 source.
 
-# Inline `columns:` instead of a CSV
+## Inline columns instead of a CSV
 
 A source may declare its projection inline in `base_config.yaml` and skip the
 mapping file entirely:
@@ -417,7 +407,7 @@ with `required` as a real `bool`, absent values as `None` rather than `""`,
 and params as JSON text — so both paths reach the identical DataFrame. That is what
 makes the inline form additive rather than a second implementation.
 
-# Deprecated lookup
+## Deprecated lookup
 
 `MappingTransformer._legacy_lookup_dimension_id` (formerly
 `_lookup_dimension_id`) survives for one release, for an out-of-tree caller.
@@ -428,7 +418,7 @@ unindexed column.
 
 Use `_index_for()` plus `DimensionKeyIndex.lookup_raw()` instead.
 
-# Debugging a mapping
+## Debugging a mapping
 
 Every miss, every dropped row and every refusal is logged. The lines worth knowing:
 
@@ -461,11 +451,3 @@ python main.py --source vectoratlas 2>&1 | grep "Built"
 An empty target table is the one silent outcome: no mapping row named it, or every
 row was dropped. Check the mapping’s `target_table` values against the list above
 before assuming the source is at fault.
-
-```
-``
-```
-
-```
-`
-```
