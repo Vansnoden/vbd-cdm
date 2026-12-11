@@ -3,10 +3,11 @@ core:
     path: "vocabularies/gadm41_KEN.gpkg"
   countries: ["KEN"]
   burden_expansion:
-    enabled: true
-    grain: admin3
-    national_allocation: true
-    force: true
+    enabled: false
+    # enabled: true
+    # grain: admin3
+    # national_allocation: true
+    # force: true
 
 # -----------------------------------------------------------------------------
 # data_sources

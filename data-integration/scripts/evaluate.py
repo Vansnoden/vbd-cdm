@@ -143,9 +143,11 @@ def command_gold_export(args) -> int:
     """Sample governed values into one labelling CSV per field."""
     session = _session(args.url)
     try:
+        fields = ([name.strip() for name in args.fields.split(",") if name.strip()]
+                  if args.fields else None)
         result = gold.export_labelling(session, args.out,
                                        per_stratum=args.per_stratum,
-                                       seed=args.seed)
+                                       seed=args.seed, fields=fields)
     finally:
         session.close()
 
@@ -153,6 +155,10 @@ def command_gold_export(args) -> int:
         logger.error("nothing was sampled; %s holds no decision, or every field "
                      "was filtered out", gold.LEDGER_TABLE)
         return 1
+    for field, entry in sorted((result.get("fields") or {}).items()):
+        logger.info("%-46s %5d sampled of %d distinct value(s); strata %s",
+                    field, entry["sampled"], sum(entry["strata"].values()),
+                    entry["strata"])
     logger.info("%d file(s), %d row(s) written to %s; label gold_decision "
                 "(accept|withhold) and gold_concept, then run gold-score",
                 len(result.get("files") or []), result["rows"], args.out)
@@ -162,7 +168,7 @@ def command_gold_export(args) -> int:
 def command_gold_score(args) -> int:
     """Score labelled CSVs and write the gold-standard summary."""
     summary = gold.score_labelling(args.dir, precision_floor=args.floor)
-    paths = gold.write_summary(summary, args.dir)
+    paths = gold.write_summary(summary, args.out)
     overall = summary["overall"]
 
     for entry in summary["fields"]:
@@ -220,11 +226,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     gold_export.add_argument("--per-stratum", type=int,
                              default=gold.DEFAULT_PER_STRATUM)
     gold_export.add_argument("--seed", type=int, default=42)
+    gold_export.add_argument("--fields", default=None,
+                             help="comma-separated table.column subset")
     gold_export.set_defaults(func=command_gold_export)
 
     gold_score = sub.add_parser(
         "gold-score", help="score labelled CSVs and write the summary")
-    gold_score.add_argument("--dir", default="outputs/evaluation/gold")
+    gold_score.add_argument("--dir", default="outputs/evaluation/gold",
+                            help="directory holding labelling_*.csv")
+    gold_score.add_argument("--out", default="outputs/evaluation",
+                            help="where gold_summary.json/md are written; must be "
+                                 "the path evaluation.checks reads")
     gold_score.add_argument("--floor", type=float,
                             default=gold.DEFAULT_PRECISION_FLOOR)
     gold_score.set_defaults(func=command_gold_score)

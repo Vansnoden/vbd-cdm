@@ -10,6 +10,7 @@ import random
 from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
+from sqlalchemy import inspect, text
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from sqlalchemy import text
@@ -102,15 +103,56 @@ def _governed_pairs(session,
     return [pair for pair in pairs if wanted is None or pair in wanted]
 
 
+def _table_exists(session, table: str) -> bool:
+    """Whether ``table`` is present in the connected schema."""
+    try:
+        names = {str(name).lower()
+                 for name in inspect(session.get_bind()).get_table_names()}
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("could not list tables: %s", exc)
+        return False
+    return table.lower() in names
+
+
+def _has_column(session, table: str, column: str) -> bool:
+    """Whether ``table.column`` exists, so an older schema still runs."""
+    try:
+        return column in {c["name"] for c in
+                          inspect(session.get_bind()).get_columns(table)}
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("could not inspect %s: %s", table, exc)
+        return False
+
+
+def _candidates_sql(session) -> str:
+    """SQL for the candidates blob, or ``NULL`` when no store carries it."""
+    # fact_concept_map holds the decision, not the evidence for it. The blob is
+    # in fact_resolution_log, one row per run, so the newest is the current one.
+    if _has_column(session, LEDGER_TABLE, "candidates"):
+        return "m.candidates"
+    if not _table_exists(session, "fact_resolution_log"):
+        logger.warning("no candidates store: labelling CSVs will carry no "
+                       "alternatives; run `alembic upgrade head`")
+        return "NULL"
+    return ("(SELECT l.candidates FROM fact_resolution_log l "
+            " WHERE l.source_table = m.source_table "
+            "   AND l.source_column = m.source_column "
+            "   AND l.source_value = m.source_value "
+            " ORDER BY l.resolved_at DESC, l.log_id DESC LIMIT 1)")
+
+
 def _ledger_rows(session, table: str, column: str) -> List[Dict[str, Any]]:
     """Every recorded decision for one field, ordered by raw value."""
+    candidates_sql = _candidates_sql(session)
     try:
         rows = session.execute(text(
-            f"SELECT source_value, decision, concept_code, vocabulary_id, "
-            f"       match_method, match_score, candidates "
-            f"FROM {LEDGER_TABLE} WHERE source_table = :t AND source_column = :c "
-            "ORDER BY source_value"), {"t": table, "c": column}).fetchall()
-    except Exception as exc:
+            "SELECT m.source_value, m.decision, m.concept_code, m.vocabulary_id, "
+            "       m.match_method, m.match_score, "
+            f"       {candidates_sql} AS candidates "
+            f"FROM {LEDGER_TABLE} m "
+            "WHERE m.source_table = :t AND m.source_column = :c "
+            "ORDER BY m.source_value"), {"t": table, "c": column}).fetchall()
+    except Exception as exc:  # noqa: BLE001
         logger.error("cannot read %s.%s: %s", table, column, exc)
         return []
     out: List[Dict[str, Any]] = []
@@ -125,7 +167,7 @@ def _ledger_rows(session, table: str, column: str) -> List[Dict[str, Any]]:
             "candidates": candidates,
         })
     return out
-
+    
 
 def _concept_names(session, keys: Iterable[Tuple[str, str]],
                    chunk: int = 500) -> Dict[Tuple[str, str], str]:
