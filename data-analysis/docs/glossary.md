@@ -12,21 +12,22 @@ the one that applies to the code in `data-analysis/` and
 | Term | Meaning |
 |---|---|
 | **CDM** | Common Data Model. The SQLite/PostgreSQL schema produced by the Python ETL. |
-| **ETL** | Extract, Transform, Load. The Python ingestion pipeline in `data-integration/`. |
+| **ETL** | Extract, Transform, Load. The Python ingestion pipeline. |
 | **VBD** | Vector-Borne Disease. |
 | **WHO** | World Health Organization. Source of the insecticide-resistance mortality thresholds. |
 | **IR** | Insecticide Resistance. Used in table names like `fact_insecticide_resistance`. |
-| **IRS** | Indoor Residual Spraying. An intervention type; not currently in the analysis pipeline. |
-| **ITN / LLIN** | Insecticide-Treated Net / Long-Lasting Insecticidal Net. An intervention type; not currently in the analysis pipeline. |
-| **EIR** | Entomological Inoculation Rate. The rate at which a human population receives infective mosquito bites. **Not computed by this pipeline.** |
-| **VGSC** | Voltage-Gated Sodium Channel. The gene carrying knockdown-resistance mutations; columns in `fact_insecticide_resistance` store VGSC genotype counts. |
-| **FDR** | False Discovery Rate. Applied via Benjamini-Hochberg on lag correlations. |
+| **IRS** | Indoor Residual Spraying. An intervention type; not in the analysis pipeline. |
+| **ITN / LLIN** | Insecticide-Treated Net / Long-Lasting Insecticidal Net. An intervention type; not in the analysis pipeline. |
+| **EIR** | Entomological Inoculation Rate. **Not computed by this pipeline.** |
+| **VGSC** | Voltage-Gated Sodium Channel. The gene carrying knockdown-resistance mutations. |
+| **FDR** | False Discovery Rate. Applied via Benjamini-Hochberg. |
 | **DLNM** | Distributed-Lag Non-linear Model. Scaffolded in `analysis_dlnm.R`. |
 | **BYM2** | Besag-York-Mollie spatial random effect, reparameterised. Scaffolded in `analysis_inla.R`. |
 | **GADM** | Global Administrative Areas. Source of the location vocabulary. |
 | **IDOMAL** | The malaria ontology, built on BFO. Source of the disease vocabulary. |
-| **NCBI** | National Center for Biotechnology Information. Source of the vector species taxonomy. |
-| **IRAC** | Insecticide Resistance Action Committee. Source of the chemical-class groupings. |
+| **NCBI** | National Center for Biotechnology Information. Source of the vector taxonomy. |
+| **IRAC** | Insecticide Resistance Action Committee. Chemical-class groupings. |
+| **OBO** | Open Biomedical Ontologies format. The serialisation IDOMAL ships in. |
 
 ---
 
@@ -36,54 +37,68 @@ the one that applies to the code in `data-analysis/` and
 
 | Term | Meaning |
 |---|---|
-| **Dimension** | A `dim_*` table. Descriptive attributes shared across facts - the "who, what, when, where" of the warehouse. |
-| **Fact** | A `fact_*` table. One row per observation or event. Facts carry foreign keys to dimensions. |
-| **Star schema** | The overall shape: fact tables at the centre, dimension tables around the edge. No snowflaking - dimensions do not reference other dimensions except via `dim_concept`. |
-| **Grain** | What one row of a fact table represents. The grain is enforced by a natural-key unique constraint, not by the primary key. |
-| **Natural key** | The set of columns that uniquely identifies a row *without* using the autoincrement primary key. Configured per table in `NATURAL_KEY_CONFIG` (`data-integration/etl/loaders/db_loader.py`). |
-| **Surrogate key** | An autoincrement integer primary key (`location_id`, `observation_id`, `case_id`, ...). Stable across ETL runs; safe to store in derived artefacts. |
-| **Sentinel** | A placeholder value written into a nullable natural-key column before insert. `''` for text, `-1.0` for `concentration`. Required because SQL treats `NULL` as distinct in unique indexes. |
-| **Upsert** | Insert-or-update keyed on the natural key. The DBLoader's default mode. |
+| **Dimension** | A `dim_*` table. Descriptive attributes shared across facts. |
+| **Fact** | A `fact_*` table. One row per observation or event, carrying FKs to dimensions. |
+| **Star schema** | Facts at the centre, dimensions around the edge. No snowflaking except via `dim_concept`. |
+| **Grain** | What one row of a fact table represents. Enforced by a natural-key unique constraint, not by the primary key. |
+| **Natural key** | The columns that uniquely identify a row without the surrogate key. Configured per table in `NATURAL_KEY_CONFIG`. |
+| **Surrogate key** | An autoincrement integer primary key. |
+| **Sentinel** | A placeholder written into a nullable natural-key column before insert. `''` for text, `-1.0` for `concentration`. |
+| **In-batch collapse** | The alternative to a sentinel: where inventing a value would be wrong, duplicates within a batch are collapsed on a narrower key. Used for `fact_disease_burden.pathogen_species` and `dim_location.location_code`. |
+| **Upsert** | Insert-or-update keyed on the natural key. |
+| **Partial update** | The loader updates only the columns a source actually populates, which is what lets several products share a natural key. |
+
+### The two location attributes
+
+| Term | Meaning |
+|---|---|
+| **`admin_level`** | Which **tier** contains a row: `admin0`, `admin1`, `admin2`, `admin3`, or `NULL` when no boundary contains it. |
+| **`location_class`** | What **kind of thing** a row is: `boundary`, `grid`, `site`, `occurrence`. |
+| **Tier vs class** | A raster cell is contained by an admin3 unit, so it has `admin_level = 'admin3'` **and** `location_class = 'grid'`. Filtering on `admin_level` alone mixes all three kinds. |
+| **Placeable** | A location with a non-null `parent_location_id`, so a study-area query can reach it. |
+| **Unplaceable** | A location with a null parent. It may still have a valid `country_code`, so a country filter matches it while an area filter never does. |
 
 ### Dimensions
 
 | Table | What it describes |
 |---|---|
-| `dim_time` | One row per calendar day, 1900-01-01 ... 2026-12-31. `date_id` is the `YYYY-MM-DD` string used by every fact table. |
-| `dim_location` | Administrative units *and* environment grid cells. `admin_level = 'grid'` marks the latter. |
-| `dim_source` | Provenance. Every fact row carries a `source_code`. |
-| `dim_vector` | Species and subspecies. Joined to facts via `vector_code`. |
+| `dim_time` | One row per calendar day, 1900-01-01 ... 2026-12-31. |
+| `dim_location` | Administrative units **and** environment grid cells, distinguished by `location_class`. |
+| `dim_source` | Provenance. One row per **product**, not per file. |
+| `dim_vector` | Species and subspecies. |
 | `dim_disease` | Disease codes, ICD-10 aligned where possible. |
 | `dim_insecticide` | Insecticide codes, IRAC-group aligned where possible. |
-| `dim_identification_method` | Diagnostic method codes. `'ESTIMATE'` is reserved for synthetic rows. |
-| `dim_resistance_test_type` | Bioassay type (WHO tube, CDC bottle, ...). |
-| `dim_socioeconomic_indicator` | World Bank indicator codes, e.g. `SP.POP.TOTL`. |
-| `dim_vocabulary`, `dim_concept` | External vocabulary registry and its concepts (GADM, IDOMAL, NCBI). |
+| `dim_identification_method` | Diagnostic method codes. `'ESTIMATE'` is reserved. |
+| `dim_resistance_test_type` | Bioassay type. |
+| `dim_socioeconomic_indicator` | World Bank indicator codes. |
+| `dim_vocabulary`, `dim_concept` | External vocabulary registry and its concepts. |
 
 ### Facts
 
 | Table | One row per... |
 |---|---|
-| `fact_vector_observation` | species x day x site x collection method |
-| `fact_environment` | climate variable x day x site |
-| `fact_insecticide_resistance` | resistance test (species x insecticide x test type x day x site) |
-| `fact_bionomics` | species x day x site bionomic observation |
-| `fact_disease_case` | reported case group (location x onset day x disease x method x source x case-status x age-group x sex) |
-| `fact_disease_burden` | yearly burden estimate (location x year x disease) |
-| `fact_intervention` | intervention event (location x start day x disease x type) |
-| `fact_socioeconomic_condition` | yearly indicator (location x year x indicator) |
-| `fact_health_facility` | facility (identified by `facility_code`) |
-| `fact_concept_map` | mapping from a raw source value to a `dim_concept` |
+| `fact_vector_observation` | species x day x site x source x stage x sex x method |
+| `fact_environment` | variable x day x site x source |
+| `fact_insecticide_resistance` | species x insecticide x concentration x unit x test type x day x site x source |
+| `fact_bionomics` | species x day x site x source |
+| `fact_disease_case` | reported case group |
+| `fact_disease_burden` | yearly burden estimate (location x year x disease x pathogen) |
+| `fact_intervention` | intervention event |
+| `fact_socioeconomic_condition` | yearly indicator |
+| `fact_health_facility` | facility |
+| `fact_concept_map` | the vocabulary decision currently in force for a raw value |
+| `fact_resolution_log` | one witnessed decision per value per run |
 
 ### Reserved values
 
 | Value | Meaning |
 |---|---|
-| `identification_method_code = 'ESTIMATE'` | Row synthesised by `fix_cases.py` / `consolidation._expand_burden_to_daily()`. Not an observation. |
-| `admin_level = 'grid'` | Location is an environment pixel, not an administrative unit. |
+| `identification_method_code = 'ESTIMATE'` | Row synthesised by the burden expansion. Not an observation. |
+| `location_class = 'grid'` | Location is an environment pixel, not an administrative unit. |
 | `location_code` starting with `GRID_` | Same as above. |
 | `mortality` in `[0, 100]` | Percentage, not proportion. WHO thresholds are `98` and `90`. |
-| `infection_rate` in `[0, 1]` | Proportion, not percentage. Deliberately different convention from `mortality`. |
+| `infection_rate` in `[0, 1]` | Proportion, not percentage. Deliberately different from `mortality`. |
+| `coverage` in `[0, 100]` | Percentage. |
 | Sentinel `''` | Stands in for `NULL` in text natural-key columns. |
 | Sentinel `-1.0` | Stands in for `NULL` in `fact_insecticide_resistance.concentration`. |
 
@@ -93,14 +108,15 @@ the one that applies to the code in `data-analysis/` and
 
 | Term | Meaning |
 |---|---|
-| `cdm_connect(db_path, db_url)` | Opens a `DBIConnection` to the CDM. Priority: `db_url` → `db_path` → `DATABASE_URL` → `SQL_LITE_DB_NAME`. |
+| `cdm_connect(db_path, db_url)` | Opens a `DBIConnection`. Priority: `db_url` → `db_path` → `DATABASE_URL` → `SQL_LITE_DB_NAME`. |
 | `cdm_query(sql, params, con, db_path, db_url)` | Runs a SQL string, returns a tibble. `list()` is treated as `NULL`. |
-| `cdm_backend(db_path, db_url)` | Detects the SQL dialect. Returns `"sqlite"` or `"postgresql"`. Used by `.loc_clause()` to pick the right JSON-array function. |
-| `resolve_location_ids(countries, locations, db_path, db_url)` | Turns country codes and/or name substrings into a tibble of `location_id`s. Aborts on zero matches. |
-| `query_*()` | One function per fact table in `R/db_queries.R`. All take `cfg` and a vector of location IDs. |
-| `cfg$db_path` | The `cfg` field holding the SQLite file path when `resolve_database()` chose the `sqlite:` block. `NULL` otherwise. |
-| `cfg$db_url` | The `cfg` field holding a full Postgres/SQLite URL when `resolve_database()` chose `postgres:` or `DATABASE_URL`. `NULL` otherwise. |
-| **Grid-cell gap** | `query_vectors()` does not return `location_id`, so `attach_grid_cells()` cannot be composed with it as currently written. Known limitation. |
+| `cdm_backend(db_path, db_url)` | Detects the SQL dialect. Used by `.loc_clause()`. |
+| `resolve_location_ids(...)` | Turns country codes, a tier and/or name substrings into a tibble of locations, optionally expanded downward through the parent chain. |
+| `resolve_grid_location_ids(...)` | The grid cells over the same area, filtered on `location_class = 'grid'`. |
+| `query_location_centroids(cfg, ids)` | Centroids for both classes in one query. |
+| `query_*()` | One function per fact table in `R/db_queries.R`. |
+| **`cell_coverage` attribute** | Attached to the wide environment frame by `query_environment()`, recording how many cells contributed and how many were requested. Read it before describing the series as a study-area mean. |
+| **Two scope attributes** | `country_code` (assigned from code/name/centroid) and `parent_location_id` (assigned from geometry). They are independent and the resulting scopes are **not nested**. |
 
 ---
 
@@ -108,19 +124,31 @@ the one that applies to the code in `data-analysis/` and
 
 | Term | Meaning |
 |---|---|
-| **Aggregation** | The period to which vectors and climate are aggregated before joining. `"monthly"` (default), `"weekly"`, or `"daily"`. |
-| **Vector abundance** | The column used as the response in vector-climate analysis. Auto-detected: `count` first, then `density_per_trap`, then the first column. |
-| **Lag correlation** | Pearson r between the climate variable at time *t - k* and vector abundance at time *t*. Computed for lags 0...`max_lag_months`. |
-| **Optimal lag** | The lag maximising `r` for a given climate variable. Selected by `slice_max(r)`, **not** by significance. |
-| **Climate envelope** | The mean +/- SD vector abundance within each decile of a climate variable. Shows the range of climate values over which abundance is high. |
-| **Seasonal pattern** | Monthly means of both series (vector and climate), each normalised to `[0, 1]` so they can be plotted on the same axis. |
-| **Benjamini-Hochberg (BH)** | FDR-controlling p-value adjustment. Adds a `p_adj` column to correlation tables when `fdr_correct = TRUE`. |
-| **WHO thresholds** | Mortality cutoffs: `>= 98%` susceptible, `90-97.99%` suspected resistance, `< 90%` resistant. Applied on the Python side; summarised on the R side. |
+| **Per-site mode** | `analyze_vector_climate()` with `environment_cells` and `site_grid`. The estimand is a correlation within a grid cell; cells are the replicates. |
+| **Pooled mode** | `analyze_vector_climate()` with `environment`. A spatial-mean series, labelled `support = "pooled_spatial_mean"`. |
+| **Aggregation** | The period to which vectors and climate are aggregated before joining: `"monthly"`, `"weekly"`, `"daily"`. |
+| **Vector abundance** | The response column. Auto-detected: `count`, then `density_per_trap`, then the first column. |
+| **Bartlett effective n** | `n_effective`, the sample size adjusted for serial correlation in both series. Monthly abundance and monthly rainfall are both autocorrelated, so the naive `n` overstates the information. All p-values use it. |
+| **`p_naive`** | The uncorrected p-value, retained for comparison. Reporting it as the result is the error the effective-n correction exists to prevent. |
+| **Lag correlation** | r between the climate variable at *t - k* and abundance at *t*. |
+| **Optimal lag** | The lag maximising `r`. Selected by `slice_max(r)`, **not** by significance. |
+| **Climate envelope** | Mean +/- SD abundance within each decile of a climate variable. |
+| **Seasonal pattern** | Monthly means of both series, each normalised to `[0, 1]`. |
+| **Benjamini-Hochberg (BH)** | FDR-controlling adjustment. Adds `p_adj` and `n_tests`. |
+| **Estimable** | The verdict a module returns before any coefficient. `insufficient = FALSE` means the support cleared both thresholds. |
+| **`insufficient`** | Logical. `TRUE` means no coefficient is reported. |
+| **`insufficient_reason`** | A sentence naming the binding constraint, generated from the measured counts. |
+| **Temporal bound** | Distinct sampling periods < `min_n`. Not relieved by more climate data. |
+| **Coverage bound** | Cells carrying both streams < cells carrying vectors. Relieved by a wider climate footprint. |
+| **Within-year rank correlation** | The primary estimator in `analyze_vector_burden()`. Each cell contributes once per year, so the estimate carries no repeated-measures inflation. |
+| **Pooled rho** | The cell-year correlation across all years. Descriptive only; a well-sampled cell enters it several times. |
+| **WHO thresholds** | `>= 98%` susceptible, `90-97.99%` suspected, `< 90%` resistant. Applied on the Python side. |
 | **Bionomics** | Vector behaviour traits: feeding preference, biting location, resting behaviour, larval site type. |
-| **Anthropophagic / Zoophagic / Mixed** | Feeding-preference categories: prefers humans / prefers animals / no strong preference. |
-| **Endophagic / Exophagic / Mixed** | Biting-location categories: bites indoors / bites outdoors / both. |
-| **Sporogonic cycle** | The period during which the malaria parasite develops inside the mosquito. Temperature-dependent, on the order of 10-14 days at tropical temperatures. Motivates the lag analysis. |
-| **Purity** | The property that an analysis function depends only on its arguments. Required for `targets` cache correctness. |
+| **Anthropophagic / Zoophagic / Mixed** | Feeding preference: humans / animals / no strong preference. |
+| **Endophagic / Exophagic / Mixed** | Biting location: indoors / outdoors / both. |
+| **Endophilic / Exophilic / Mixed** | Resting behaviour: indoors / outdoors / both. |
+| **Sporogonic cycle** | Parasite development inside the mosquito. Temperature-dependent, 10-14 days at tropical temperatures. Motivates the lag analysis. |
+| **Purity** | The property that an analysis function depends only on its arguments. Required for cache correctness. |
 
 ---
 
@@ -128,30 +156,30 @@ the one that applies to the code in `data-analysis/` and
 
 | Term | Meaning |
 |---|---|
-| **Target** | A node in the DAG. Has a name, a command, and a cached value on disk. |
-| **DAG** | Directed Acyclic Graph. The dependency structure of the pipeline. |
-| **Cache / store** | The `_targets/` directory holding every target's serialised value. Safe to delete; expensive to rebuild. |
-| **`tar_make()`** | Run the pipeline, executing only targets that are out of date. |
-| **`tar_target()`** | Declare a target. First argument is the name, second is the command. |
-| **`tar_quarto()`** | Render a `.qmd` file as a target. Its value is the rendered output path. |
-| **`tar_load(name)`** | Load a target's value into the current R session. |
-| **`tar_read(name)`** | Return a target's value without loading it into the session. |
-| **`tar_invalidate(name)`** | Force a target to re-run on the next `tar_make()`, without deleting the cache. |
-| **`tar_destroy()`** | Delete the entire cache. Everything re-runs. |
+| **Target** | A node in the DAG. Has a name, a command, and a cached value. |
+| **DAG** | Directed Acyclic Graph. |
+| **Cache / store** | The `_targets/` directory. Safe to delete; expensive to rebuild. |
+| **`tar_make()`** | Run the pipeline, executing only out-of-date targets. |
+| **`tar_target()`** | Declare a target. |
+| **`tar_quarto()`** | Render a `.qmd` as a target. |
+| **`tar_load()`, `tar_read()`** | Load a target's value; read it without binding. |
+| **`tar_invalidate()`** | Force a target to re-run without deleting the cache. |
+| **`tar_destroy()`** | Delete the cache. |
 | **`tar_manifest()`** | Print every target and its command. |
-| **`tar_visnetwork()`** | Interactive DAG visualisation. |
-| **`tar_progress()`** | Show which targets ran, were skipped, or errored. |
-| **`tar_meta()`** | Print metadata: run times, warnings, errors, sizes. |
-| **`tar_outdated()`** | List targets that would run on the next `tar_make()`. |
-| **`tar_option_set()`** | Set pipeline-wide defaults: attached packages, cache format, memory policy. |
-| **`tar_source()`** | Source every file in `R/`. Called at the top of `_targets.R`. |
-| **`cfg`** | The single configuration object passed to nearly every target. Built once from `config.yml`. |
-| **`sanitize_for_quarto()`** | Recursively replaces `NA` with `NaN` / `""` so parameter objects can survive Quarto's YAML round-trip. |
-| **`analysis_results`** | The bundled list of every analysis output and figure path. Consumed by `analysis_report.qmd`. |
-| **`qa_rds`, `results_rds`** | File targets that serialise the sanitised bundles to `outputs/analysis/data/`. Their paths are passed to `tar_quarto()` as `execute_params`. |
+| **`tar_visnetwork()`** | Interactive DAG. |
+| **`tar_progress()`, `tar_meta()`** | What ran; when, how long, with what warnings. |
+| **`tar_outdated()`** | List targets that would run next. |
+| **`tar_option_set()`** | Pipeline-wide defaults. |
+| **`tar_source()`** | Source every file in `R/`. |
+| **`cfg`** | The single **identity** object passed to nearly every target. |
+| **`vc_opts`, `vb_opts`** | The **policy** objects: climate and burden thresholds. Kept separate from `cfg` so a threshold change invalidates the analysis targets only. |
+| **`sanitize_for_quarto()`** | Replaces `NA` with `NaN`/`""` so parameters survive Quarto's YAML round-trip. |
+| **`analysis_results`** | The bundled list of every analysis output and figure path. |
+| **`qa_rds`, `results_rds`** | File targets that serialise the sanitised bundles. |
 | **`*_report_published`** | File targets that copy the rendered HTML into `outputs/analysis/reports/`. |
-| **`fig_dir`, `data_dir`, `rep_dir`** | Output directories derived from `cfg$output_dir`, created by `_targets.R`. |
-| **`*_validated`** | A guard target that aborts the pipeline if its input is empty. Used for `vectors_validated`, `environment_validated`, `cases_validated`. |
+| **`site_grid`, `site_grid_validated`, `site_grid_summary`** | The spatial pairing, the guard that aborts on an empty pairing, and its one-row summary. |
+| **`*_validated`** | A guard target that aborts the pipeline if its input is empty. |
+| **`summarize_analysis.R`** | Not a target. A script that reads the cached bundle and writes `analysis_summary.txt`. |
 
 ---
 
@@ -159,14 +187,15 @@ the one that applies to the code in `data-analysis/` and
 
 | Term | Meaning |
 |---|---|
-| `config.yml` | The single source of truth. Two top-level blocks: `vbd-cdm-analysis:` and `database:`. |
-| `read_cfg(key)` | Reads a required key from the analysis block. Aborts with `cli::cli_abort()` if missing. |
-| `read_cfg_opt(key, default)` | Reads an optional key. Returns `default` on failure. |
+| `config.yml` | The single source of truth. Two top-level blocks. |
+| `read_cfg(key)` | Reads a required key. Aborts if missing. |
+| `read_cfg_opt(key, default)` | Reads an optional key. |
 | `read_db_block()` | Returns the whole `database:` block. |
-| `resolve_database(db_block)` | Turns the `database:` block into `list(db_path, db_url)`. Handles `postgres:` (preferred), then `sqlite:`, then `DATABASE_URL`. |
-| `normalize_all_list(x)` | Collapses `[]`, `["ALL"]`, `["*"]` etc. to `NULL`, meaning "no filter". Errors if `"ALL"` is mixed with explicit values. |
-| `new_analysis_config(...)` | Builds the `cfg` list. Class `"analysis_config"`. |
-| **Config invalidation** | Because `cfg` is a single global, changing any key invalidates every target that reads `cfg`, including the extraction queries. |
+| `resolve_database(db_block)` | Turns the block into `list(db_path, db_url)`. |
+| `normalize_all_list(x)` | Collapses `[]`, `["ALL"]`, `["*"]` to `NULL`. Errors if `"ALL"` is mixed with explicit values. |
+| `study_area` | `admin_level` (a **tier**) plus `names`. Expanded downward through the parent chain. |
+| `locations` | A bare name list with no tier filter. Retained for compatibility; prefer `study_area`. |
+| **Config invalidation** | Because `cfg` is a single global, changing any identity key invalidates every target that reads it. Policy keys are exempt. |
 
 ---
 
@@ -174,21 +203,24 @@ the one that applies to the code in `data-analysis/` and
 
 | Term | Meaning |
 |---|---|
-| **Extractor** | Reads a source file into a pandas DataFrame. `FileExtractor` dispatches on file extension. |
-| **Transformer** | Turns a source DataFrame into per-table DataFrames using a mapping CSV. `MappingTransformer`. |
-| **Loader** | Upserts DataFrames into the CDM. `DBLoader`. |
-| **Consolidator** | Post-load cleanup: FK repair, deduplication, vocabulary matching. `DataConsolidator`. |
-| **Mapping CSV** | Declares how source columns become CDM columns. |
-| **Transform** | A named operation on a value. `none`, `map`, `cast`, `date_parse`, `format_date`, `split`, `unit_convert`, `coalesce`, `derive_category`, `concat`. |
-| **`ref`** | A transform parameter that triggers a dimension FK lookup: `{"ref": "dim_location.name"}`. |
-| **Orphan** | A fact row whose foreign key does not exist in the referenced dimension. Detected and repaired (or quarantined) by `_align_fact_foreign_keys()`. |
-| **Quarantine** | Orphan rows whose FK is `NOT NULL` and cannot be repaired are copied to `_quarantine_<table>` before deletion, for forensic inspection. |
-| **Aggregation-aware reassignment** | `_aggregate_and_reassign()`. When two fact rows collide on their natural key after an FK reassignment, SUM counts, AVG rates, MIN categoricals. Avoids the silent data loss of the previous merge-then-delete behaviour. |
-| **DBSCAN** | Density-based clustering used to merge nearby locations. Operates on haversine distance with `eps = 5 km` by default. |
-| **ISO alpha-2 / alpha-3** | Two- and three-letter country codes. The CDM stores alpha-2 (`KE`, `TZ`). `ISO_COUNTRY_CODES` in the consolidation module maps between them. |
-| **Staging table** | A temporary table used by the PostgreSQL COPY path. Created with `LIKE <target> INCLUDING DEFAULTS`, filled by `COPY`, then merged with `INSERT ... ON CONFLICT`. |
-| **Alembic** | The schema-migration tool. Every change to `database/models.py` must be accompanied by an autogenerated migration under `alembic/versions/`. |
-| **`alembic_version`** | The bookkeeping table Alembic writes. Excluded from every schema-inspection routine in this project. |
+| **Extractor** | Reads a source file into a pandas DataFrame. |
+| **Transformer** | Turns a source DataFrame into per-table DataFrames using a mapping CSV. |
+| **Loader** | Upserts DataFrames into the CDM. |
+| **Consolidator** | Post-load cleanup: FK repair, classification, deduplication, vocabulary matching, and the parentage census. |
+| **Mapping CSV** | Declares how source columns become CDM columns. Nine columns. |
+| **Transform** | A named operation on a value: `none`, `map`, `resolve`, `cast`, `date_parse`, `format_date`, `split`, `unit_convert`, `coalesce`, `concat`, `derive_category`. |
+| **`ref`** | A transform parameter that triggers a dimension FK lookup. |
+| **Orphan** | A fact row whose FK does not exist in the referenced dimension. |
+| **Quarantine** | Orphans whose FK is NOT NULL and cannot be repaired are copied to `_quarantine_<table>` before deletion. |
+| **Aggregation-aware reassignment** | When two fact rows collide after an FK reassignment, SUM counts, AVG rates, MIN categoricals. |
+| **`location_class` assignment** | `normalize_location_classes`, stage A6b. Classifies a row into boundary/grid/site/occurrence from its own geometry and provenance. |
+| **`admin_level` derivation** | `normalize_admin_levels`, stage A6b. Derives the containing tier from the parent chain, so an unparented row keeps `NULL`. |
+| **Parentage census** | The validation phase's report of placeable and unplaceable fact rows per table. |
+| **DBSCAN** | Density-based clustering used by one merge path. Operates on haversine distance with `eps = 5 km` by default. |
+| **ISO alpha-2 / alpha-3** | Two- and three-letter country codes. The CDM stores alpha-2. |
+| **Staging table** | A temporary table used by the PostgreSQL COPY path. |
+| **Alembic** | The schema-migration tool. |
+| **`alembic_version`** | Alembic's bookkeeping table. Excluded from every schema-inspection routine. |
 
 ---
 
@@ -196,66 +228,21 @@ the one that applies to the code in `data-analysis/` and
 
 | Term | Meaning |
 |---|---|
-| **Vocabulary** | A named external taxonomy: `GADM`, `IDOMAL`, `NCBI`. Registered in `dim_vocabulary`. |
-| **Concept** | One term in a vocabulary. `dim_concept` stores code, name, class, parent, and synonyms. |
-| **`concept_id`** | The FK from a dimension row (e.g. `dim_location`) to `dim_concept`. Populated only on a confident match. |
-| **`standard_code`** | The vocabulary's own code for the matched concept (e.g. `GID_2_KEN.3_1` for a GADM admin-2). Stored on the dimension row. |
-| **Exact match** | Raw value equals `concept_name` case-insensitively after whitespace collapse. Auto-approved. |
-| **Normalized match** | Match after stripping diacritics and collapsing whitespace (species-normalised for the vector domain). Auto-approved. |
-| **Fuzzy match** | RapidFuzz `token_set_ratio >= 0.85`. Recorded with `is_approved = FALSE`, awaiting human review. |
-| **`fact_concept_map`** | Records every match attempt: source table, source column, source value, matched concept, method, score, approval flag. |
-
----
-
-## Environment variables
-
-| Variable | Effect |
-|---|---|
-| `DATABASE_URL` | `sqlite:///...` or `postgresql://...`. Checked by `cdm_connect()` after an explicit `db_path` / `db_url` and before `SQL_LITE_DB_NAME`. |
-| `SQL_LITE_DB_NAME` | Filename only. Searched in the project root and its parent. Note the misspelling - `LITE`, not `LITE`. |
-
-> The `config` package is not used anywhere in this pipeline, so
-> `R_CONFIG_ACTIVE` has no effect.
-
----
-
-## Climate variables
-
-The `variable` column of `fact_environment` stores short names, mostly
-ERA5-style:
-
-| Name | Meaning | Aggregation rule |
-|---|---|---|
-| `t2m` | Temperature at 2 m above ground | Mean |
-| `tp` | Total precipitation | **Sum** |
-| `d2m` | Dewpoint temperature at 2 m | Mean |
-| `rh` | Relative humidity | Mean |
-| `ndvi` | Normalised Difference Vegetation Index | Mean |
-| `evi` | Enhanced Vegetation Index | Mean |
-| `lst_day`, `lst_night` | Land surface temperature, day / night | Mean |
-| `temperature_mean`, `temperature_min`, `temperature_max` | Pre-aggregated temperature summaries | Mean |
-| `rainfall_total` | Pre-aggregated rainfall | **Sum** |
-| `relative_humidity` | Relative humidity (alt. name) | Mean |
-| `aridity_index` | Aridity index | Mean |
-| `potential_breeding_sites` | Count of potential breeding sites | Mean |
-
-The aggregation rule is applied by
-`analysis_vector_climate.R::.is_rain_var()`: names in
-`{tp, precipitation, rainfall_total}` are summed; everything else is
-averaged.
-
----
-
-## Common confusions
-
-Things that look like synonyms but are not:
-
-| Looks similar | Actually |
-|---|---|
-| `mortality` vs `infection_rate` | Percentage in `[0, 100]` vs proportion in `[0, 1]`. |
-| `location_id` vs `location_code` | Surrogate integer PK vs natural text key (`GRID_...` for grid cells). |
-| `date_id` vs `date` | `date_id` is the string FK on fact tables. `date` is the `Date` column on `dim_time`. Always join on `date_id`. |
-| `cfg$db_path` vs `cfg$db_url` | Exactly one is non-`NULL` per run. `resolve_database()` sets one and leaves the other `NULL`. |
-| `vector_code` vs `species_name` | Code is the FK (`ANOGAM`); name is the label (`Anopheles gambiae`). Always join on `vector_code`. |
-| `case_count` vs `COUNT(*)` | `case_count` is a value column (aggregated rows carry > 1). `COUNT(*)` counts rows. |
-| `is_approved` in `fact_concept_map` | `TRUE` for exact/normalized matches (auto-approved), `FALSE` for fuzzy matches awaiting review. |
+| **Pack** | A directory under `vocabularies/registry/` holding a `manifest.yaml`. Two kinds: concept and parameter. |
+| **Concept pack** | Declares concepts and a `field_scope` it may govern. |
+| **Parameter pack** | Declares policy values and nothing to match against. `who-resistance` is one. |
+| **Vocabulary** | A named external taxonomy. |
+| **Concept** | One term in a vocabulary. |
+| **`concept_id`** | The FK from a dimension row to `dim_concept`. |
+| **`standard_code`** | The vocabulary's own code for the matched concept (e.g. `GID_2_KEN.3_1`). |
+| **The ladder** | Six rungs: exact, normalised, alias, fuzzy, ambiguous, unresolved. |
+| **`auto_accepted`** | A concept was applied. The only decision that authorises stamping or rewriting. |
+| **`needs_review`** | A match whose band was not good enough to apply unsupervised. |
+| **`rejected`** | A human verdict. Never produced by the resolver. |
+| **`unresolved`** | No match at any rung. |
+| **fuzzy threshold / margin** | Read from the pack on every call. No default anywhere in the resolver. |
+| **`registry_digest`** | SHA-256 over sorted `(pack_id, version)` pairs of both kinds. The provenance stamp recorded with every decision. |
+| **`dim_vocabulary.extra`** | `{"checksum_artefact": "manifest"|"csv"}`. Two writers hash two different artefacts into one column. |
+| **Ledger vs bridge** | `fact_resolution_log` is append-only, one row per value per run. `fact_concept_map` is the current state, one row per value. |
+| **`is_approved`** | Three-state human verdict: `NULL` unreviewed, `TRUE` approved, `FALSE` rejected. No automated writer touches it. |
+| **Alias rung defect** | IDOMAL synonyms are stored as raw `Synonym('...', scope='EXACT')` strings, so the alias rung never fires for that pack. See [Vocabulary → Known limitation](vocabulary.md). |

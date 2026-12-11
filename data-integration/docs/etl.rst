@@ -7,15 +7,14 @@ a stage can be exercised on its own. Two things thread through all of them: a
 
 .. code-block:: text
 
-    ┌───────────┐   ┌────────────┐   ┌──────────────┐   ┌────────┐   ┌──────────────┐
-    │ RunContext│──▶│ Extractor  │──▶│ Transformer  │──▶│ Loader │──▶│ Consolidator │
-    │ registry  │   │ FileExtract│   │ MappingTrans │   │ DBLoader│  │ + vocabulary │
-    │ run id    │   │            │   │ + resolver   │   │ + ledger│  │ + alignment  │
-    └───────────┘   └────────────┘   └──────────────┘   └────────┘   └──────┬───────┘
-         │                │                  │                │              │
-      packs,          pandas DF         {table: DF}       upsert into     merge, dedup,
-      digest,         (or a chunk        per target        CDM, ledger,    resolve,
-      countries       generator)         table             projection      classify
+    RunContext --> Extractor --> Transformer --> Loader --> Consolidator
+    registry       FileExtractor  MappingTrans   DBLoader   + vocabulary
+    run id                        + resolver     + ledger    + alignment
+    countries                                                  + classify
+
+         packs,      pandas DF      {table: DF}   upsert into   merge, dedup,
+         digest,     (or a chunk     per target    CDM, ledger,  resolve,
+         countries    generator)      table         projection    classify
 
 .. contents:: On this page
    :local:
@@ -40,8 +39,10 @@ the same run and the same vocabulary release:
      - A ``VocabularyRegistry``, or ``None`` when no packs are shipped. A missing
        directory is a warning, not a failure; a malformed manifest raises.
    * - ``registry_digest``
-     - SHA-256 over the sorted ``(pack_id, version)`` pairs. Recorded next to every
-       decision so "which knowledge produced this" has an answer.
+     - SHA-256 over the sorted ``(pack_id, version)`` pairs of both pack kinds.
+       Recorded next to every decision so "which knowledge produced this" has an
+       answer, and so a run that classified a bioassay under different cut-offs
+       cannot share a digest with one that did not.
    * - ``countries``
      - The study-area filter, from ``core.countries``.
 
@@ -55,7 +56,7 @@ Stage 1 — Config
 ``base_config.yaml`` has three top-level blocks:
 
 * ``core`` — the study: ``countries``, ``study_area``, ``grid_scope``,
-  ``admin_boundaries.path``.
+  ``admin_boundaries.path``, ``burden_expansion``.
 * ``data_sources`` — one entry per source.
 * ``process.steps`` — which of ``ingest_data``, ``consolidate``,
   ``generate_summary`` run.
@@ -116,7 +117,7 @@ dispatches on the lower-case extension:
 
 .. list-table::
    :header-rows: 1
-   :widths: 22 78
+   :widths: 24 76
 
    * - Extension
      - Backend
@@ -141,6 +142,11 @@ dispatches on the lower-case extension:
      - ``pyreadstat``, chunked
    * - ``geojson``, ``gpkg``, ``shp``
      - ``pyogrio``; geometry dropped by default
+
+Nineteen extensions are dispatched. ``.tif`` and ``.tiff`` share one reader and
+``.grib`` and ``.grib2`` share one; the dispatch table lists them separately
+because a source file is named with one or the other and a missing entry
+fails before the reader is reached.
 
 ``extract_mode``
 ~~~~~~~~~~~~~~~~
@@ -260,7 +266,9 @@ Three tables deserve a note:
 * ``fact_disease_burden`` — ``pathogen_species`` is nullable and part of the key,
   and cannot take a sentinel without inventing an organism. In-batch duplicates
   collapse on ``(location_id, year, disease_code)``.
-* ``fact_insecticide_resistance`` — ``concentration`` takes the sentinel ``-1.0``.
+* ``fact_insecticide_resistance`` — ``concentration`` takes the sentinel ``-1.0``,
+  and ``concentration_unit`` is part of the key: ``0.05`` in percent and ``0.05``
+  in µg are different assays.
 
 Rows are also collapsed on the conflict target whenever every one of its columns is
 present and non-null, so PostgreSQL never sees one statement touching the same
@@ -322,7 +330,7 @@ and each writes exactly one of ``cases_mean``, ``incidence_rate`` or
 ``prevalence_rate``. Before the fix the last source wiped the other two to NULL.
 
 **Consequence.** A source cannot clear an existing column to NULL through the
-standard path. That is a known limitation; see :doc:`cdm_contract` §8.
+standard path. That is a known limitation; see :doc:`cdm_contract` §7.
 
 The resolution ledger
 ~~~~~~~~~~~~~~~~~~~~~
@@ -365,6 +373,12 @@ follow reconciliation because they need ``concept_id``.
    sharing a non-empty ``standard_code``, place rows from the GID's own parent
    encoding, and parent grid cells to their nearest administrative unit *within the
    same country*.
+#. **A6b class** — ``normalize_location_classes`` assigns ``location_class``
+   (``boundary``/``grid``/``site``/``occurrence``) and ``normalize_admin_levels``
+   derives ``admin_level`` from the row's position in the parent chain. These are
+   the two columns that answer different questions; see :doc:`cdm_contract` §5.2.
+   A row that resolves no boundary at all keeps ``admin_level = NULL``, which is
+   how an unplaceable location is recognised.
 #. **VOCAB load** — ``load_shipped_vocabularies``, idempotent by checksum.
 #. **A8 reconcile** — ``standardize_vocabularies`` records the registry's packs in
    ``dim_vocabulary`` and resolves every bound field, writing decisions and
@@ -388,11 +402,14 @@ follow reconciliation because they need ``concept_id``.
    map (a hand-written map once omitted ``dim_resistance_test_type``, and the merge
    deleted rows a fact table still referenced).
 #. **Burden** — ``expand_burden_to_daily`` and ``fix_orphaned_burden_records``.
+   The expansion is declined by a volume guard in the evaluated configuration;
+   see :doc:`cdm_contract` §9.
 #. **Resistance** — ``_compute_resistance_status`` with the cut-offs read from the
    ``who-resistance`` pack, then a verification pass that reports any stored status
    contradicting them.
 #. **Fact duplicates** — ``resolve_fact_table_duplicates``.
-#. **Validation** — country-code coverage and consistency, and the hierarchy check.
+#. **Validation** — country-code coverage and consistency, the hierarchy check,
+   and a parentage census reporting placeable and unplaceable fact rows per table.
 
 Duplicate resolution is guarded
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -405,6 +422,19 @@ The guard matters because the rebuild is destructive by construction: rows are
 deleted and re-inserted, so any column missing from the SELECT list would come back
 NULL. Grouping uses ``dropna=False`` — pandas otherwise drops NaN-key groups and
 deletes exactly the rows the merge exists to keep.
+
+The parentage census
+~~~~~~~~~~~~~~~~~~~~
+
+The validation phase reports, for every fact table, the number of rows whose
+location carries a parent and the number whose location does not. The split is
+not incidental: an unplaceable row is invisible to every area-scoped query,
+because a study area is resolved by walking ``parent_location_id``. In the
+evaluated build 80.1% of ``fact_insecticide_resistance`` rows are unplaceable,
+so four-fifths of that table cannot enter a spatial analysis while remaining
+fully present and countable. A consumer that reports a study-area subset without
+the placeable denominator invites the reader to infer data loss where there is only
+a georeferencing deficit.
 
 Running consolidation standalone
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -223,6 +223,42 @@ Determinism is a contract, not a preference:
 * the candidates JSON is serialised with ``sort_keys=True`` and fixed separators,
   so two runs produce byte-identical evidence.
 
+Known limitation: the alias rung has never fired for IDOMAL
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The alias rung compares a probe against ``extra.synonyms``. The IDOMAL builder
+populates that list from the OBO ``synonym`` stanza, and it stores the **raw
+serialisation** rather than the term:
+
+.. code-block:: text
+
+    Synonym('Malignant tertian malaria', scope='EXACT')
+
+A probe of ``"Malignant tertian malaria"`` therefore fails an exact comparison
+and also fails the normalised comparison, because the normaliser does not strip
+the ``Synonym(...)`` wrapper. The rung is implemented and correct; the data it
+reads is malformed for its purpose.
+
+Two consequences, both verified against the evaluated build:
+
+* No disease name resolved through the alias rung. The two
+  species-qualified malaria names in that build
+  (``Malaria (P. falciparum)``, ``Malaria (P. vivax)``) both came back
+  ``unresolved`` even though ``IDOMAL:0000191`` and ``IDOMAL:0000192`` exist in
+  the loaded vocabulary.
+* A synonym-hostile pack is invisible until somebody inspects a decision. The
+  counts look healthy because the exact and normalised rungs carry almost every
+  match.
+
+The repair is a rewrite of the stored synonym strings into plain terms, performed
+once against ``dim_concept.extra`` or at build time in the CSVs. ``scripts/fix_synonyms.py``
+implements the rewrite and has been dry-run tested; it is **not** applied to the
+evaluated build, so the evaluated state is the pre-repair state and the two
+disease misses stand.
+
+Anything that consumes ``extra.synonyms`` should assume it may hold a serialised
+wrapper rather than a term, and either strip it or refuse the row.
+
 The four decisions
 ------------------
 
@@ -305,6 +341,12 @@ duplicate witnesses of one decision. There is deliberately no foreign key to
 ``dim_vocabulary``: the ledger must survive a vocabulary row being re-versioned
 or deleted, and it records resolutions against packs that may not be loaded yet.
 
+One caveat on the ``candidates`` column: in the evaluated build it is empty for
+every row, because the resolver's ranked candidate list is not currently
+persisted by the writer. The column, its type and its JSON shape are correct; the
+population is not. Read the ledger as a record of decisions taken, not yet as a
+record of the evidence behind them.
+
 A human review is protected
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -326,15 +368,6 @@ What still needs a human, from the ledger for one run::
     WHERE run_id = :run_id
       AND decision <> 'auto_accepted'
     ORDER BY source_column, match_score DESC;
-
-The candidate the resolver leaned towards, with scores::
-
-    SELECT source_value, j.value ->> 'code'   AS concept_code,
-                       j.value ->> 'name'   AS concept_name,
-                       j.value ->> 'score'  AS score
-    FROM fact_resolution_log, json_each(candidates) AS j
-    WHERE source_column = 'species_name' AND decision = 'needs_review'
-    ORDER BY score DESC;
 
 To **approve** a decision, write the human verdict *and* its author. A verdict
 without a reviewer is rejected by ``database.schemas.FactConceptMapCreate``,
@@ -399,6 +432,11 @@ survey sites and grid cells; a concept-driven rename would overwrite a site's ow
 name with its district's and destroy the identity the site exists to carry. A
 location's name is its own; its boundary membership is ``standard_code``.
 
+The same principle governs ``dim_location.location_class`` and
+``dim_location.admin_level``: neither is a vocabulary field, and no pack may
+govern them. Class and tier are assigned by the consolidation phases described in
+:doc:`etl`, not by a concept match.
+
 Normalisers
 -----------
 
@@ -428,6 +466,9 @@ A manifest names a chain by id (``normalizer_chain: [generic, species_canon]``);
 first match — a vocabulary whose ``concept_norm`` cannot be computed must not be
 loaded, because a wrong normalised key silently widens the L2 rung for as long as
 the row lives.
+
+Note that no normaliser strips an OBO serialisation wrapper. That is why the alias
+rung is inert for IDOMAL as shipped; see the limitation above.
 
 Manifest keys
 -------------
@@ -492,10 +533,14 @@ Optional, with the value used when absent:
    * - ``admin_level_map``
      - ``{}``
      - Integer boundary level to ``dim_location.admin_level``. Declaring one
-       without the other, or leaving a level unmapped, is a load error.
+       without the other, or leaving a level unmapped, is a load error. This maps
+       a boundary layer to a **tier**; it has nothing to say about
+       ``location_class``, which no pack governs.
    * - ``grid_level``
      - ``null``
-     - The ``admin_level`` value that marks a synthetic grid cell.
+     - The tier that a synthetic grid cell is attached to. A grid cell still
+       carries ``location_class = 'grid'``; the pack declares where in the tree it
+       hangs, not what kind of row it is.
    * - ``resistance_thresholds``
      - ``null``
      - ``{susceptible: <pct>, suspected: <pct>}``, each in ``[0, 100]``, with
@@ -551,6 +596,11 @@ notice was to read the CSV. A path passed where an identity belongs is rejected
 explicitly. An empty build raises rather than writing a header-only CSV: a
 vocabulary with no concepts resolves nothing and reports success.
 
+The OBO builder is also where the ``Synonym(...)`` defect originates. It writes
+the stanza's raw value into the ``synonyms`` column; a build that extracted the
+term inside the quotes would make the alias rung work. Fixing the builder is the
+better repair, and the one the CSV shape below assumes.
+
 The CSV shape both builders agree on:
 
 .. list-table::
@@ -569,7 +619,8 @@ The CSV shape both builders agree on:
      - Optional. Hierarchy.
    * - ``synonyms``
      - Optional, pipe-delimited (``"malaria|falciparum malaria"``). Read into
-       ``extra.synonyms`` and matched by the alias rung.
+       ``extra.synonyms`` and matched by the alias rung. **Must be plain terms**;
+       an OBO serialisation here makes the rung inert.
    * - ``definition``
      - Optional. Read into ``extra.definition``.
    * - ``centroid_lat``, ``centroid_lon``
@@ -652,6 +703,16 @@ the log:
 A third, quieter cause: concepts stored under an unversioned id. The log names the
 count and says to re-load through
 ``VocabularyLoader.load_csv(csv, registry.get(pack_id))``.
+
+**A synonym that obviously exists does not match.** Inspect the stored value::
+
+    SELECT json_extract(extra, '$.synonyms')
+    FROM dim_concept
+    WHERE vocabulary_id = 'idomal@2024-05' AND concept_code = 'IDOMAL:0000191';
+
+If the result is a list of strings starting ``Synonym(``, the builder wrote the
+OBO stanza rather than the term and the alias rung cannot fire. See the limitation
+above.
 
 **``fact_concept_map`` is empty but ``dim_concept`` has rows.** No pack claims the
 field. ``alignment_report`` lists every ungoverned field with its distinct count.

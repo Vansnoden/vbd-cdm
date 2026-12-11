@@ -18,51 +18,24 @@ cd ../data-integration
 python main.py --config base_config.yaml
 ```
 
-See the `data-integration/docs/` directory for what the database
-contains.
-
 ---
 
 ## Install
 
-From the project root (`data-analysis/`):
-
 ```r
-# One-time setup: install every package pinned in renv.lock
 renv::restore()
+renv::status()
 ```
 
 `renv::restore()` installs into a project-local library at
-`renv/library/`. Nothing is written to your system R library. The first
-run will take 10-30 minutes depending on what's already cached on your
-machine.
-
-Verify the result:
-
-```r
-renv::status()
-# No issues found -- the project is in a consistent state.
-```
+`renv/library/`. Nothing is written to your system R library.
 
 If `renv::restore()` fails, see
 [Troubleshooting → `renv::restore()` fails](troubleshooting.md#renvrestore-fails).
 
-### If `renv.lock` is missing or stale
-
-```r
-renv::init()       # create the lockfile from what's currently installed
-renv::snapshot()   # update an existing lockfile to match reality
-```
-
-`renv::init()` on a project that already has an `renv.lock` will prompt
-before overwriting. Read the prompt.
-
 ---
 
 ## Verify the database is visible
-
-Before running the pipeline, confirm the R side can reach the CDM. The
-database block in `config.yml` is read via `resolve_database()`:
 
 ```r
 source("R/config.R")
@@ -70,56 +43,58 @@ source("R/db.R")
 
 db <- resolve_database(read_db_block())
 print(db)
-# $db_path
-# [1] "../data-integration/vbd_cdm.db"
-# $db_url
-# NULL
 
 con <- cdm_connect(db$db_path, db$db_url)
 DBI::dbListTables(con)
-#  [1] "alembic_version"                 "dim_concept"
-#  [3] "dim_disease"                     "dim_identification_method"
-#  [5] "dim_insecticide"                 "dim_location"
-#  [7] "dim_resistance_test_type"        "dim_socioeconomic_indicator"
-#  [9] "dim_source"                      "dim_time"
-# [11] "dim_vocabulary"                  "dim_vector"
-# [13] "fact_bionomics"                  "fact_concept_map"
-# [15] "fact_disease_burden"             "fact_disease_case"
-# [17] "fact_environment"                "fact_health_facility"
-# [19] "fact_insecticide_resistance"     "fact_intervention"
-# [21] "fact_socioeconomic_condition"    "fact_vector_observation"
-
 DBI::dbDisconnect(con)
 ```
 
-If `cdm_connect()` errors with `Database not found at '...'`, the
-`sqlite.db_path` under the `database:` block in `config.yml` points
-somewhere that doesn't exist. It is resolved relative to the project root
-via `here::here()`, **not** the working directory. See
-[Configuration → the database block](configuration.md#the-database-block).
+Twenty-two tables plus `alembic_version`. If `cdm_connect()` errors with
+`Database not found at '...'`, the `sqlite.db_path` under `database:` points
+somewhere that doesn't exist. It is resolved relative to the project root via
+`here::here()`, **not** the working directory.
 
-### Quick row-count sanity check
-
-Once connected, verify the tables you intend to analyse are non-empty:
+### Row-count sanity check
 
 ```r
 con <- cdm_connect(db$db_path, db$db_url)
 
 DBI::dbGetQuery(con, "
-  SELECT 'vectors'     AS tbl, COUNT(*) AS n FROM fact_vector_observation
-  UNION ALL SELECT 'environment',    COUNT(*)      FROM fact_environment
-  UNION ALL SELECT 'resistance',     COUNT(*)      FROM fact_insecticide_resistance
-  UNION ALL SELECT 'bionomics',      COUNT(*)      FROM fact_bionomics
-  UNION ALL SELECT 'cases',          COUNT(*)      FROM fact_disease_case
+  SELECT 'vectors'          AS tbl, COUNT(*) AS n FROM fact_vector_observation
+  UNION ALL SELECT 'environment',           COUNT(*)  FROM fact_environment
+  UNION ALL SELECT 'resistance',            COUNT(*)  FROM fact_insecticide_resistance
+  UNION ALL SELECT 'bionomics',             COUNT(*)  FROM fact_bionomics
+  UNION ALL SELECT 'burden',                COUNT(*)  FROM fact_disease_burden
+  UNION ALL SELECT 'cases',                 COUNT(*)  FROM fact_disease_case
+  UNION ALL SELECT 'interventions',         COUNT(*)  FROM fact_intervention
 ")
+```
 
+`cases` and `interventions` are **allowed** to be zero, and both are zero in
+the reference configuration. The pipeline is vector-centred and runs anyway.
+`vectors` and `environment` are not allowed to be zero; the
+`vectors_validated` and `environment_validated` targets abort if they are.
+
+### Placeable coverage
+
+Worth running once, because it determines what any spatial analysis can
+reach:
+
+```r
+con <- cdm_connect(db$db_path, db$db_url)
+DBI::dbGetQuery(con, "
+  SELECT 'resistance' AS tbl, COUNT(*) AS rows,
+         SUM(l.parent_location_id IS NULL) AS unplaceable
+  FROM fact_insecticide_resistance r
+  JOIN dim_location l ON r.location_id = l.location_id
+")
 DBI::dbDisconnect(con)
 ```
 
-`fact_disease_case` is allowed to be empty - the pipeline is
-vector-centred and will run anyway. The other four are **not** allowed
-to be empty; the pipeline aborts if `vectors` or `environment` return
-zero rows. See [Data access](data-access.md) for what each table holds.
+An unplaceable row has no administrative parent, so no study-area query can
+return it. In the reference build 80.1% of resistance assays are
+unplaceable. If your count is high, the study-area figures are drawn from a
+much smaller denominator than the table row count suggests.
 
 ---
 
@@ -129,43 +104,28 @@ zero rows. See [Data access](data-access.md) for what each table holds.
 targets::tar_make()
 ```
 
-The first run will take several minutes. Subsequent runs are incremental
-- `targets` hashes every input (code, config, cached values) and skips
-targets whose inputs haven't changed.
+The first run takes a few minutes; subsequent runs are incremental.
 
 ### Watch what's happening
 
 ```r
-# Preview what will run
 targets::tar_visnetwork()
-
-# Or, from the console after starting:
 targets::tar_progress()
+targets::tar_outdated()
 ```
-
-`tar_visnetwork()` opens an interactive DAG in the RStudio Viewer (or a
-browser). Green nodes are up to date; grey nodes are out of date; red
-nodes errored on the last run.
 
 ### Interrupting a run
 
-`targets::tar_make()` is safe to interrupt (`Ctrl-C`). Each target's
-value is committed atomically. An interrupted run leaves the cache
-consistent; re-running picks up where it left off.
+`tar_make()` is safe to interrupt (`Ctrl-C`). Each target's value is
+committed atomically.
 
 ### Re-running in-process
-
-By default, `targets` runs each target in a **child R session**. This is
-robust but makes debugging harder, because errors from the child process
-are reported tersely in the parent. To run everything in the current
-session:
 
 ```r
 targets::tar_make(callr_function = NULL)
 ```
 
-The error messages are clearer, at the cost of losing parallelism and
-isolation.
+Clearer error messages, no parallelism.
 
 ---
 
@@ -173,70 +133,66 @@ isolation.
 
 ### Load the results bundle
 
-Every analysis output and figure path is collected into one list, cached
-as the target `analysis_results`:
-
 ```r
 targets::tar_load(analysis_results)
 str(analysis_results, max.level = 1)
 ```
 
-The bundle contains:
-
 | Element | What it is |
 |---|---|
-| `cfg` | The resolved configuration |
-| `locations` | `dim_location` rows matching the study area |
-| `vectors`, `environment`, `resistance`, `bionomics`, `cases`, `burden` | Extraction outputs |
-| `vector_seasonal`, `vector_climate`, `resistance_summary`, `bionomics_summary`, `seasonal` | Analysis outputs |
-| `cases_available`, `cases_n` | Boolean and count for the case-context report section |
+| `cfg`, `vc_opts`, `vb_opts` | Resolved configuration and the two threshold lists |
+| `locations`, `grid_locations` | Study-area rows and grid cells |
+| `location_centroids`, `site_grid`, `site_grid_summary` | Spatial pairing |
+| `vectors`, `environment_cells`, `environment`, `resistance`, `bionomics`, `cases`, `burden` | Extraction outputs |
+| `vector_seasonal`, `vector_climate`, `vector_burden`, `resistance_summary`, `bionomics_summary`, `seasonal` | Analysis outputs |
+| `intervention_summary`, `intervention_burden`, `intervention_vector` | Intervention outputs, empty by default |
+| `cases_available`, `cases_n` | Boolean and count for the case-context section |
 | `qa` | Data-availability summary |
 | `fig_*` | Character vector(s) of written figure paths |
 
 ### Open the reports
-
-Two HTML reports are rendered by the pipeline and copied into
-`outputs/analysis/reports/` by the `*_report_published` targets:
 
 ```r
 browseURL("outputs/analysis/reports/qa_report.html")
 browseURL("outputs/analysis/reports/analysis_report.html")
 ```
 
-**Read the QA report first.** It tells you whether the data are missing,
-filtered out, or mis-joined, before you try to interpret the analysis.
-See [Plots and reports](plots-and-reports.md) for what each section
-contains.
+or from a shell, since `browseURL()` is not a shell command:
 
-### Inspect individual figures
-
-```r
-targets::tar_load(fig_vector_climate)
-# [1] "outputs/analysis/figures/Case_Study_vector_climate_correlations.png"
-# [2] "outputs/analysis/figures/Case_Study_vector_climate_t2m.png"
-# [3] "outputs/analysis/figures/Case_Study_vector_climate_tp.png"
-# [4] "outputs/analysis/figures/Case_Study_vector_climate_by_group.png"
-
-browseURL(fig_vector_climate[2])
+```bash
+xdg-open outputs/analysis/reports/analysis_report.html
 ```
+
+**Read the QA report first.** It tells you whether data are missing, filtered
+out, or mis-joined before you interpret anything.
+
+### A plain-text summary
+
+`summarize_analysis.R` reads the cached bundle and writes
+`analysis_summary.txt`. It is the fastest way to see the support counts and
+any refusal:
+
+```bash
+Rscript summarize_analysis.R
+sed -n '/Vector-climate/,/^$/p' analysis_summary.txt
+```
+
+Note that it reads the cache, not the database. If the cache is stale the
+summary is stale, and the timestamp on the first line is how you tell.
 
 ---
 
 ## The output directory
 
-After a successful run, `outputs/analysis/` contains:
+After a successful run on the reference database:
 
 ```
 outputs/analysis/
 |-- figures/
-|   |-- Case_Study_vector_seasonal.png
-|   |-- Case_Study_vector_climate_correlations.png
-|   |-- Case_Study_vector_climate_t2m.png
-|   |-- Case_Study_vector_climate_tp.png
-|   |-- Case_Study_vector_climate_by_group.png
-|   |-- Case_Study_resistance.png
-|   |-- Case_Study_bionomics.png
-|   `-- Case_Study_seasonal.png
+|   |-- Case Study_vector_seasonal.png
+|   |-- Case Study_vector_burden.png
+|   |-- Case Study_resistance.png
+|   `-- Case Study_bionomics.png
 |-- data/
 |   |-- qa.rds
 |   `-- analysis_results.rds
@@ -245,64 +201,50 @@ outputs/analysis/
     `-- analysis_report.html
 ```
 
-The filenames are derived from `cfg$study_name`. If you change
-`study_name` in `config.yml`, the filenames change. See
-[Configuration → `study_name`](configuration.md#study_name).
+**Four figures, not six.** The climate figures are absent because the
+analysis refuses to estimate: `fig_vector_climate` returns
+`character(0)` and the log says why. The seasonal figure is absent because
+`fact_disease_case` is empty. `fig_intervention_*` are absent for the same
+reason.
+
+This is the expected state of a run on the reference database. A missing
+figure is a refusal, not a failure, and the refusal reason is in the summary
+and in the report.
 
 ### Where the cache lives
 
-The `targets` cache is at **`data-analysis/_targets/`** - the project
-root, not under `outputs/`. This is `targets`' default and the current
-`_targets.R` does not override it.
-
-```
-data-analysis/
-|-- _targets/                 # the cache
-|-- outputs/analysis/         # the figures, RDS, and reports
-|-- R/
-|-- _targets.R
-`-- config.yml
-```
-
-The cache is safe to delete but expensive to rebuild. Use
-`targets::tar_destroy()` rather than `rm -rf`:
-
-```r
-targets::tar_destroy()         # removes _targets/ cleanly
-targets::tar_make()            # rebuilds from scratch
-```
-
-If you want the cache under `outputs/analysis/` instead, see
-[Pipeline → Cache location](pipeline.md#cache-location).
+At **`data-analysis/_targets/`** — the project root, not under `outputs/`.
+Use `targets::tar_destroy()` rather than `rm -rf`.
 
 ---
 
 ## Verify the run
 
-A successful first run should produce:
+A successful first run on the reference database should produce:
 
-1. **Between seven and eight PNG figures** under
-   `outputs/analysis/figures/`. The by-group heatmap is written
-   unconditionally given the current `_targets.R` (which sets
-   `group_cols = c("species_name")`). The seasonal figure is written
-   only when `fact_disease_case` contains rows; on a database with no
-   case data, `plot_seasonal` returns `invisible(NULL)` and no file is
-   written.
+1. **Four PNG figures.** More if the underlying streams are populated:
+   the climate figures appear once a cell reaches `min_n` paired months,
+   and the seasonal figure once `fact_disease_case` has rows.
 2. **Two RDS files** under `outputs/analysis/data/`.
 3. **Two HTML reports** under `outputs/analysis/reports/`.
-4. **No errors** in `targets::tar_progress()`.
-
-Check:
+4. **No errored targets.**
 
 ```r
 targets::tar_progress()
-# All targets should be "built" or "skipped", not "errored".
-
 targets::tar_meta(fields = c("name", "error"), targets_only = TRUE)
-# The `error` column should be NA for every row.
 ```
 
-If any target errored, see [Troubleshooting](troubleshooting.md).
+Warnings are expected and are not failures: the empty intervention table, the
+empty case table, and the deliberate climate refusal all surface as warnings.
+
+```r
+targets::tar_meta(fields = c("name", "warnings")) |>
+  dplyr::filter(!is.na(warnings)) |>
+  print(n = 40)
+```
+
+Anything naming `dropped`, `many-to-many` or a `ggplot` warning about groups
+is worth reading; anything naming an empty table is the expected state.
 
 ---
 
@@ -322,16 +264,12 @@ If any target errored, see [Troubleshooting](troubleshooting.md).
 
 ## Cheat sheet
 
-Everything you need after the initial setup:
-
 ```r
 # Run everything that's out of date
 targets::tar_make()
 
-# See what will run
-targets::tar_visnetwork()
-
-# See what ran
+# See what will run, and what ran
+targets::tar_outdated()
 targets::tar_progress()
 
 # Load a result
@@ -341,13 +279,16 @@ targets::tar_load(analysis_results)
 targets::tar_invalidate(seasonal)
 targets::tar_make()
 
-# Force everything to re-run
+# Force everything
 targets::tar_destroy()
 targets::tar_make()
 
-# After re-running the ETL: invalidate the extraction targets
+# After re-running the ETL, invalidate scope, pairing and extraction
 targets::tar_invalidate(c(
-  locations, vectors, environment, resistance, bionomics, cases, burden
+  locations, grid_locations, location_centroids,
+  site_grid, site_grid_validated, site_grid_summary,
+  vectors, environment_cells, environment, resistance, bionomics,
+  cases, burden, interventions
 ))
 targets::tar_make()
 ```
@@ -356,22 +297,16 @@ targets::tar_make()
 
 ## A note on first-run performance
 
-The first `targets::tar_make()` on a fresh database has no cache to
-draw on, so it runs every target in dependency order. Timings scale
-roughly with:
-
 | Target | Typical cost |
 |---|---|
+| Scope and pairing | under a second each, except `site_grid` |
+| `site_grid` | under a second for 639 sites × 849 cells |
 | Extraction queries | seconds each |
-| `vector_climate` | seconds to a minute, depending on grid size |
-| Plot functions | seconds each |
+| `environment_cells` | a few seconds for 40,180 rows |
+| `vector_climate` | seconds; it refuses early when the support is short |
+| `vector_burden` | under a second |
+| Plot functions | a few seconds each |
 | Quarto renders | tens of seconds each |
 
-On subsequent runs, only targets whose inputs changed re-run. A typical
-"nothing changed" run finishes in under a minute.
-
-If the first run feels slow, `targets::tar_visnetwork()` shows which
-targets are running in parallel. The six extraction targets
-(`vectors`, `environment`, `resistance`, `bionomics`, `cases`, `burden`)
-are independent and run concurrently by default. The
-`analysis_vector_climate` target is usually the longest single step.
+A typical "nothing changed" run finishes in a few seconds. The initial run
+is dominated by the two Quarto renders.
