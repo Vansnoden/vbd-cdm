@@ -1,6 +1,3 @@
-## `mapping.rst`
-
-```rst
 Mapping CSV format
 ==================
 
@@ -194,8 +191,10 @@ logs ``Unknown transform type`` and passes the value through unchanged.
      - Rule-based label. Rules are evaluated top to bottom and the first whose
        conditions **all** hold wins. See below.
 
+.. _mapping-rules:
+
 ``derive_category`` rule shape
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 ::
 
@@ -380,8 +379,8 @@ different filters, and loads the dimensions in between:
 
 .. code-block:: text
 
-    chunk ──▶ transform(target_filter=DIMENSION_TABLES) ──▶ load_dimensions()
-          ──▶ transform(target_filter=FACT_TABLES)      ──▶ load_facts()
+    chunk --> transform(target_filter=DIMENSION_TABLES) --> load_dimensions()
+          --> transform(target_filter=FACT_TABLES)      --> load_facts()
 
 That ordering is what guarantees an FK target exists before the fact insert. It is
 also why each pass builds its own transformer: the fact pass's dimension indexes are
@@ -429,8 +428,8 @@ ORDER BY`` per dimension per chunk — cheap next to the fact batch it precedes,
 it is why the log shows the same "seeded dim_location" line repeatedly on a chunked
 source.
 
-Inline ``columns:`` instead of a CSV
------------------------------------
+Inline columns instead of a CSV
+-------------------------------
 
 A source may declare its projection inline in ``base_config.yaml`` and skip the
 mapping file entirely:
@@ -554,4 +553,3 @@ Every miss, every dropped row and every refusal is logged. The lines worth knowi
 An empty target table is the one silent outcome: no mapping row named it, or every
 row was dropped. Check the mapping's ``target_table`` values against the list above
 before assuming the source is at fault.
-```

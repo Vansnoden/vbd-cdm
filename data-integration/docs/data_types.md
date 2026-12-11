@@ -1,4 +1,4 @@
-#### Supported data types
+# Supported data types
 
 The CDM supports the integration of nineteen extensions across nine format
 families. Each family has its own set of parameters or options during
@@ -27,17 +27,17 @@ determines what its columns mean.
 | 18 | Raster | `.tiff` | `rioxarray` | windowed |
 | 19 | Raster | `.cog` | `rioxarray` | windowed |
 
-Two clarifications that the previous list of sixteen did not carry:
+Two clarifications that a shorter list does not carry:
 
-**`.tif` and `.tiff` are the same reader.** Both dispatch to
-`rioxarray`; the distinction is a filename convention, not a format. `.cog`
-is a *Cloud Optimized* GeoTIFF and is read by the same path, so a windowed
-read on a `.cog` is remote-friendly while the other two are not.
+**`.tif` and `.tiff` are the same reader.** Both dispatch to `rioxarray`; the
+distinction is a filename convention, not a format. `.cog` is a *Cloud
+Optimized* GeoTIFF and is read by the same path, so a windowed read on a `.cog`
+is remote-friendly while the other two are not.
 
 **`.grib2` is a distinct extension to dispatch on, not a distinct format.**
 `cfgrib` handles both; the extractor lists it because source files are named
 that way and a missing dispatch entry would fail before the reader is reached.
 
-One further extension is accepted but not counted above: `csv` sources may
-also be supplied as `.txt` with an explicit `sep`, which uses the same reader
-and no separate dispatch entry. Prefer `.csv`.
+One further extension is accepted but not counted above: `csv` sources may also
+be supplied as `.txt` with an explicit `sep`, which uses the same reader and no
+separate dispatch entry. Prefer `.csv`.

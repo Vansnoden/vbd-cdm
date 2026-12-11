@@ -9,10 +9,10 @@ Entity-relationship diagram
 .. figure:: ../../../er_diagram.png
    :align: center
    :width: 100%
+   :alt: Entity-relationship diagram of the VBD CDM
 
-   The CDM at a glance. Dimensions are white; facts are grey.
-
-   Regenerate with ``python scripts/generate_er_neo.py``.
+   The CDM at a glance. Dimensions are white; facts are grey. Regenerate with
+   ``python scripts/generate_er_neo.py``.
 
 Layout
 ------

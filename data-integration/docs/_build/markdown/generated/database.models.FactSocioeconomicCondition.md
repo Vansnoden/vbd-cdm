@@ -43,15 +43,15 @@ for example, any mapped columns or relationships.
 
 #### indicator_code
 
-#### source_code
-
-#### indicator_value
-
 #### location
 
 #### indicator
 
 #### source
+
+#### source_code
+
+#### indicator_value
 
 #### \_\_init_\_(\*\*kwargs)
 

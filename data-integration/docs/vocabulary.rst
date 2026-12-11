@@ -113,7 +113,7 @@ What standardisation reads and writes
 -------------------------------------
 
 ``dim_vocabulary`` — one row per release
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. list-table::
    :header-rows: 1
@@ -140,7 +140,7 @@ What standardisation reads and writes
        existed keep ``extra = NULL``, which reads as *artefact unknown*.
 
 ``dim_concept`` — one row per concept
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. list-table::
    :header-rows: 1
@@ -251,10 +251,10 @@ Two consequences, both verified against the evaluated build:
   match.
 
 The repair is a rewrite of the stored synonym strings into plain terms, performed
-once against ``dim_concept.extra`` or at build time in the CSVs. ``scripts/fix_synonyms.py``
-implements the rewrite and has been dry-run tested; it is **not** applied to the
-evaluated build, so the evaluated state is the pre-repair state and the two
-disease misses stand.
+once against ``dim_concept.extra`` or at build time in the CSVs.
+``scripts/fix_synonyms.py`` implements the rewrite and has been dry-run tested; it
+is **not** applied to the evaluated build, so the evaluated state is the
+pre-repair state and the two disease misses stand.
 
 Anything that consumes ``extra.synonyms`` should assume it may hold a serialised
 wrapper rather than a term, and either strip it or refuse the row.
@@ -292,8 +292,8 @@ Where the decisions are stored
 
 Two tables, two jobs. They are not duplicates.
 
-``fact_concept_map`` — the **current** state
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+``fact_concept_map`` — the current state
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 One row per ``(source_table, source_column, source_value)``. Holds the decision
 that is in force now, with its provenance:
@@ -326,8 +326,8 @@ Only ``auto_accepted`` resolutions appear here. A withheld decision has no
 applied concept, so a projection row claiming one would be a false statement
 about the database's state; the evidence stays in the ledger.
 
-``fact_resolution_log`` — the **append-only** ledger
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+``fact_resolution_log`` — the append-only ledger
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 One row per ``(source_table, source_column, source_value, run_id)``, for **every**
 resolution including ``unresolved`` and ``needs_review``. Writing is

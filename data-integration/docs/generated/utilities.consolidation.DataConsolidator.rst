@@ -23,6 +23,7 @@
       ~DataConsolidator.expand_burden_to_daily
       ~DataConsolidator.fix_location_country_codes
       ~DataConsolidator.fix_orphaned_burden_records
+      ~DataConsolidator.normalize_location_classes
       ~DataConsolidator.resolve_fact_table_duplicates
       ~DataConsolidator.resolve_location_names
       ~DataConsolidator.standardize_country_codes

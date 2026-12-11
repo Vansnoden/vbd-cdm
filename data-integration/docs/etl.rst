@@ -249,7 +249,7 @@ Stage 4 — Load
 ``main`` uses ``batch_size=10000, upsert=True, use_copy=True``.
 
 Natural keys and sentinels
-~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 ``NATURAL_KEY_CONFIG`` declares, per table, the conflict target (which must match a
 real unique constraint or the upsert does not bite), the sentinels substituted for
@@ -373,12 +373,12 @@ follow reconciliation because they need ``concept_id``.
    sharing a non-empty ``standard_code``, place rows from the GID's own parent
    encoding, and parent grid cells to their nearest administrative unit *within the
    same country*.
-#. **A6b class** — ``normalize_location_classes`` assigns ``location_class``
-   (``boundary``/``grid``/``site``/``occurrence``) and ``normalize_admin_levels``
-   derives ``admin_level`` from the row's position in the parent chain. These are
-   the two columns that answer different questions; see :doc:`cdm_contract` §5.2.
-   A row that resolves no boundary at all keeps ``admin_level = NULL``, which is
-   how an unplaceable location is recognised.
+#. **A6b class and tier** — one internal phase assigns ``location_class``
+   (``boundary``/``grid``/``site``/``occurrence``) from the row's own geometry and
+   provenance, and derives ``admin_level`` from the row's position in the parent
+   chain. These are the two columns that answer different questions; see
+   :doc:`cdm_contract` §5.2. A row that resolves no boundary at all keeps
+   ``admin_level = NULL``, which is how an unplaceable location is recognisable.
 #. **VOCAB load** — ``load_shipped_vocabularies``, idempotent by checksum.
 #. **A8 reconcile** — ``standardize_vocabularies`` records the registry's packs in
    ``dim_vocabulary`` and resolves every bound field, writing decisions and
@@ -412,7 +412,7 @@ follow reconciliation because they need ``concept_id``.
    and a parentage census reporting placeable and unplaceable fact rows per table.
 
 Duplicate resolution is guarded
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Both the fact-duplicate pass and the aggregation path only act on groups that
 actually exist. On a clean database the log reads ``fact_environment: no
