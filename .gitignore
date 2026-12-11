@@ -198,7 +198,7 @@ data-integration/tests/fixtures/golden/*.tmp
 data-integration/temp_schema.dot
 data-integration/temp_diagram.dot
 data-integration/temp_unflattened.dot
-data-integration/er_diagram.png
+# data-integration/er_diagram.png
 data-integration/.coverage
 data-integration/htmlcov/
 data-integration/.pytest_cache/
