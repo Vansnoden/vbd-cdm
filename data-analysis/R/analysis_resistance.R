@@ -60,6 +60,11 @@ analyze_resistance <- function(resistance) {
 }
 
 #' Plot insecticide resistance summary
+#'
+#' @param result     Output of analyze_resistance().
+#' @param study_name Study name used in titles and file names.
+#' @param out_dir    Directory for PNG files.
+#' @return Character vector of file paths (invisibly).
 #' @export
 plot_resistance <- function(result, study_name, out_dir) {
   if (!is.null(result$error)) {
@@ -76,7 +81,7 @@ plot_resistance <- function(result, study_name, out_dir) {
     ) +
       ggplot2::geom_col(position = "stack", alpha = 0.85) +
       ggplot2::scale_fill_manual(
-        values = c("Susceptible"         = "#10B981",
+        values = c("Susceptible"          = "#10B981",
                    "Suspected Resistance" = "#F59E0B",
                    "Resistant"            = "#EF4444"),
         na.value = "grey70"
@@ -117,7 +122,9 @@ plot_resistance <- function(result, study_name, out_dir) {
       ggplot2::labs(title = "No mortality data")
   }
   
-  pC <- if (nrow(result$temporal) > 0) {
+  # A single year has no trend to draw: geom_line() over one row is a point,
+  # and ggplot warns about it on every run.
+  pC <- if (nrow(result$temporal) > 1) {
     ggplot2::ggplot(
       result$temporal,
       ggplot2::aes(x = .data$year, y = .data$mean_mort)
@@ -131,6 +138,13 @@ plot_resistance <- function(result, study_name, out_dir) {
       ggplot2::labs(x = NULL, y = "Mean mortality (%)",
                     title = "Temporal trend") +
       theme_cdm()
+  } else if (nrow(result$temporal) == 1) {
+    ggplot2::ggplot() + ggplot2::theme_void() +
+      ggplot2::labs(
+        title = "No temporal trend",
+        subtitle = glue::glue("All {result$temporal$n} bioassay(s) fall in ",
+                              "{result$temporal$year}")
+      )
   } else {
     ggplot2::ggplot() + ggplot2::theme_void() +
       ggplot2::labs(title = "No temporal data")

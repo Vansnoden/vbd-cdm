@@ -378,27 +378,57 @@ analyze_vector_climate <- function(vectors,
     tibble::tibble()
   }
   
-  # --- Decide whether a coefficient may be reported ------------------------
-  # Two distinct ways to fail: too few paired rows overall, and enough rows
-  # spread so thinly that no single cell reaches min_n. The second is the one
-  # that would otherwise report a pooled r from data no cell can support.
-  insufficient <- n_pairs < min_n
+  # --- Which cells and periods each side covers ---------------------------
+  # Two independent bounds decide estimability. A per-cell series cannot be
+  # longer than the number of periods the vector survey used anywhere, whatever
+  # the climate coverage is; and it cannot outlast the climate series on that
+  # cell. Naming both stops a coverage statement from implying that fixing
+  # coverage would make the estimate possible.
+  n_vector_cells   <- if (per_site)
+    dplyr::n_distinct(vec_agg$grid_location_id) else NA_integer_
+  n_climate_cells  <- if (per_site)
+    dplyr::n_distinct(environment_cells$location_id) else NA_integer_
+  n_joined_cells   <- if (per_site) n_units else NA_integer_
+  n_vector_periods <- dplyr::n_distinct(vec_agg$date)
+  
+  temporal_bound <- n_vector_periods < min_n
+  coverage_bound <- per_site && n_joined_cells < n_vector_cells
+  
+  insufficient <- n_pairs < min_n || temporal_bound ||
+    (per_site && n_joined_cells == 0)
+  
   reason <- if (!insufficient) {
     NA_character_
-  } else if (per_site) {
+  } else if (temporal_bound) {
     paste0(
-      n_pairs, " paired site-month(s) across ", n_units, " grid cell(s); ",
-      min_n, " are required. The vector series holds ", nrow(vectors),
-      " observation(s) in ", dplyr::n_distinct(vectors$date),
-      " distinct day(s). A correlation at this n cannot separate climate ",
-      "from season."
+      "The vector survey yields ", n_vector_periods, " distinct sampling ",
+      "period(s) over ", nrow(vectors), " observation(s), so no grid cell can ",
+      "accumulate more than ", n_vector_periods, " paired month(s) against a ",
+      "threshold of ", min_n, ". ",
+      if (coverage_bound) paste0(
+        "Coverage compounds this: climate reaches ", n_climate_cells, " of ",
+        "the ", n_vector_cells, " cell(s) the sampled sites pair to, leaving ",
+        n_joined_cells, " cell(s) carrying both and ", n_pairs, " paired ",
+        "site-month(s). ")
+      else "",
+      "Reaching the threshold would require extending the sampling series, ",
+      "not the climate surface: ", n_vector_periods, " paired observation(s) ",
+      "cannot separate climate from season at any aggregation."
+    )
+  } else if (coverage_bound) {
+    paste0(
+      "Climate covers ", n_climate_cells, " grid cell(s) while the sampled ",
+      "sites pair to ", n_vector_cells, "; only ", n_joined_cells,
+      " cell(s) carry both, giving ", n_pairs, " paired site-month(s) against ",
+      "a threshold of ", min_n, ". The binding constraint here is the spatial ",
+      "coverage of fact_environment."
     )
   } else {
     paste0(
-      "Pooled mode: ", n_pairs, " month(s) of a spatial mean over ",
-      dplyr::n_distinct(merged$date), " period(s). Vector observations ",
-      "pooled across locations share no spatial support with a mean over ",
-      "the grid, so r describes the study area's shape, not a response."
+      "Pooled mode: ", n_pairs, " period(s) of a spatial mean over ",
+      dplyr::n_distinct(n_climate_cells), " cell(s). Vector observations ",
+      "pooled across locations share no spatial support with a mean over the ",
+      "grid, so r describes the study area's shape, not a response."
     )
   }
   
@@ -406,9 +436,10 @@ analyze_vector_climate <- function(vectors,
       (nrow(site_summary) == 0 || max(site_summary$n_cells) < min_sites)) {
     insufficient <- TRUE
     reason <- paste0(
-      n_pairs, " paired site-month(s) across ", n_units, " grid cell(s), but ",
-      if (nrow(site_summary) == 0) "no cell" else
-        paste0("only ", max(site_summary$n_cells), " cell(s)"),
+      n_pairs, " paired site-month(s) across ", n_joined_cells, " grid cell(s), ",
+      "but ",
+      if (nrow(site_summary) == 0) "no cell"
+      else paste0("only ", max(site_summary$n_cells), " cell(s)"),
       " reached ", min_n, " paired months. ", min_sites,
       " cell(s) are required before a per-site coefficient is reported."
     )
@@ -456,6 +487,8 @@ analyze_vector_climate <- function(vectors,
     support               = if (per_site) "per_site" else "pooled_spatial_mean",
     insufficient          = insufficient,
     insufficient_reason   = reason,
+    temporal_bound        = temporal_bound,
+    coverage_bound        = coverage_bound,
     aggregation           = aggregation,
     vector_col            = vector_col,
     climate_variables     = climate_variables,
@@ -480,6 +513,12 @@ analyze_vector_climate <- function(vectors,
       n_groups           = if (length(group_cols))
         dplyr::n_distinct(merged[group_cols]) else 1L,
       n_spatial_units    = n_units,
+      n_vector_cells     = n_vector_cells,
+      n_climate_cells    = n_climate_cells,
+      n_joined_cells     = n_joined_cells,
+      n_vector_periods   = n_vector_periods,
+      temporal_bound     = temporal_bound,
+      coverage_bound     = coverage_bound,
       support            = if (per_site) "per_site" else "pooled_spatial_mean",
       min_n              = min_n,
       min_sites          = min_sites,
@@ -716,15 +755,14 @@ plot_vector_climate <- function(result, study_name, out_dir) {
       "i" = result$insufficient_reason
     ))
   } else {
-    for (fn in list(.plot_correlation_summary)) {
-      p <- tryCatch(fn(result, study_name, out_dir),
-                    error = function(e) {
-                      warning("Could not plot correlation summary: ",
-                              conditionMessage(e))
-                      NULL
-                    })
-      if (!is.null(p)) paths <- c(paths, p)
-    }
+    f_cor <- tryCatch(.plot_correlation_summary(result, study_name, out_dir),
+                      error = function(e) {
+                        warning("Could not plot correlation summary: ",
+                                conditionMessage(e))
+                        NULL
+                      })
+    if (!is.null(f_cor)) paths <- c(paths, f_cor)
+    
     for (var in result$climate_variables) {
       p <- tryCatch(
         .plot_one_variable(result, var, study_name, out_dir),

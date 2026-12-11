@@ -2,7 +2,7 @@
 ========================================================================
 Analysis summary
 ========================================================================
-Generated:  2026-12-11 12:52:32 EAT
+Generated:  2026-12-11 13:52:39 EAT
 Host:       void-ThinkPad-T460
 R version:  R version 4.5.2 (2025-10-31)
 Project:    /home/void/Documents/codes/vbd-cdm/data-analysis
@@ -19,50 +19,78 @@ env_variables    : [2 values: t2m, tp]
 species_filter   : [2 values: funestus group, Anopheles gambiae]
 max_lag_months   :     6
 output_dir       : outputs/analysis
+test-size policy : min_n =    24, min_sites =     3, max_grid_distance_km =    10
 
 ========================================================================
 Data availability
 ========================================================================
-Locations resolved:       960
+Locations resolved:       959
   by location_class and admin_level:
       class   tier Freq
    boundary admin1    7
    boundary admin2   53
    boundary admin3  260
-       site admin3  640
-Grid locations resolved:  840
+       site admin3  639
+Grid locations resolved:  849
 
 -- Site to grid-cell pairing -----------------------------------------
 input location_class    : site and occurrence rows only
 candidate cells         : grid rows only
-sites paired            : 0
+sites paired            : 639
+distinct grid cells     : 212
+median distance (km)    : 1.71
+max distance (km)       : 4.08
 vectors:                        128 row(s)
                            2015-01-01 to 2020-11-01
+                                 90 sites
 environment mean:              4018 row(s)
                            2015-01-01 to 2025-12-31
-environment cells:                0 row(s)
+                                 24 of 849 cell(s) contributing
+environment cells:            40180 row(s)
+                           2015-01-01 to 2025-12-31
+                                  5 cells
 resistance:                     186 row(s)
                            2015-01-01 to 2020-11-01
+                                 90 sites
 bionomics:                       82 row(s)
                            2015-01-01 to 2020-11-01
+                                 46 sites
 cases:                            0 row(s)
-burden:                           0 row(s)
+burden:                        9075 row(s)
+                                825 cells
 
 cases_available:         FALSE
 cases_n:                     0
 
 -- QA table inventory ------------------------------------------------
        dataset n_records   date_min   date_max
-     locations       960                      
+     locations       959                      
          cases         0                      
        vectors       128 2015-01-01 2020-11-01
    environment      4018 2015-01-01 2025-12-31
 
 Grid scope:
                              measure   n
-                 grid cells in scope 840
-   grid cells with a containing tier 840
+                 grid cells in scope 849
+   grid cells with a containing tier 849
              grid cells with no tier   0
+
+Site pairing:
+                measure   value
+           sites paired 639.000
+    distinct grid cells 212.000
+   median distance (km)   1.714
+      max distance (km)   4.078
+
+-- Spatial support by data stream ------------------------------------
+        stream  rows units  unit_type
+       vectors   128    90      sites
+   environment 40180     5 grid cells
+        burden  9075   825 grid cells
+
+vector pairing cells:     212
+cells also in burden:     207
+cells also with climate:  5
 
 ========================================================================
 Vector seasonality  (analyze_vector_seasonal)
@@ -117,59 +145,50 @@ year-over-year (first 24 rows):
 ========================================================================
 Vector-climate associations  (analyze_vector_climate)
 ========================================================================
-support:           (none)
+support:           per_site
 aggregation:       monthly
 vector_col:        count
 climate_variables: [2 values: t2m, tp]
 group_cols:        species_name
-total pairs:          34
-spatial units:     (none)
-date range:        2015-01-01 to 2020-11-01
-mean_vector:        1613
-max_vector:        3.113e+04
-n_groups:              2
-min_n:             (none)
-min_sites:         (none)
-p-value basis:     (none)
+total pairs:           3
+spatial units:         2
+cells with vectors:   64
+cells with climate:    5
+cells in both:         2
+date range:        2015-01-01 to 2015-10-01
+mean_vector:       97.67
+max_vector:          148
+n_groups:              1
+min_n:                24
+min_sites:             3
+p-value basis:     Bartlett effective n
 
-estimable:         TRUE
+estimable:         FALSE
+
+  NO COEFFICIENT IS REPORTED FOR THIS STUDY.
+  The vector survey yields 22 distinct sampling period(s) over 128 observation(s), so no grid cell can accumulate more than 22 paired month(s) against a threshold of 24. Coverage compounds this: climate reaches 5 of the 64 cell(s) the sampled sites pair to, leaving 2 cell(s) carrying both and 3 paired site-month(s). Reaching the threshold would require extending the sampling series, not the climate surface: 22 paired observation(s) cannot separate climate from season at any aggregation.
+
 
 pooled correlations (support-labelled):
-   climate_variable        r      p  n ci_lower ci_upper  p_adj
-                t2m  0.02642 0.8821 34  -0.3146   0.3614 0.8821
-                 tp -0.19962 0.2577 34  -0.5038   0.1486 0.5154
+   climate_variable  r  p p_naive n n_effective ci_lower ci_upper p_adj n_tests
+                t2m NA NA      NA 3          NA       NA       NA    NA       0
+                 tp NA NA      NA 3          NA       NA       NA    NA       0
 
 per-cell summary (cells reaching min_n):
   (empty)
 
 optimal lags (max r, pooled):
-   climate_variable lag      r      p  n ci_lower ci_upper
-                t2m   6 0.1161 0.5562 28  -0.2686   0.4689
-                 tp   5 0.1724 0.3711 29  -0.2072   0.5069
+  (empty)
 
-lag correlations (first 24 rows):
-   climate_variable lag        r      p  n ci_lower ci_upper p_adj
-                t2m   0  0.02642 0.8821 34  -0.3146   0.3614   0.9
-                t2m   1 -0.16231 0.3668 33  -0.4789   0.1917   0.9
-                t2m   2  0.03719 0.8399 32  -0.3156   0.3809   0.9
-                t2m   3  0.02354 0.9000 31  -0.3336   0.3748   0.9
-                t2m   4 -0.06139 0.7472 30  -0.4125   0.3056   0.9
-                t2m   5 -0.08717 0.6530 29  -0.4396   0.2886   0.9
-                t2m   6  0.11613 0.5562 28  -0.2686   0.4689   0.9
-                 tp   0 -0.19962 0.2577 34  -0.5038   0.1486   0.9
-                 tp   1 -0.10169 0.5734 33  -0.4300   0.2504   0.9
-                 tp   2 -0.25863 0.1529 32  -0.5571   0.0990   0.9
-                 tp   3 -0.24396 0.1860 31  -0.5507   0.1208   0.9
-                 tp   4 -0.07636 0.6884 30  -0.4249   0.2919   0.9
-                 tp   5  0.17243 0.3711 29  -0.2072   0.5069   0.9
-                 tp   6 -0.08848 0.6543 28  -0.4468   0.2943   0.9
+lag correlations:  (suppressed; see estimable above)
 
 per-group correlations (pooled support):
-        species_name climate_variable         r      p  n ci_lower ci_upper
-   Anopheles gambiae              t2m  0.002077 0.9939 16  -0.4941   0.4973
-   Anopheles gambiae               tp -0.272854 0.3066 16  -0.6770   0.2577
-      funestus group              t2m  0.061726 0.8078 18  -0.4172   0.5138
-      funestus group               tp -0.198967 0.4287 18  -0.6092   0.2953
+        species_name climate_variable  r  p p_naive n n_effective ci_lower
+   Anopheles gambiae              t2m NA NA      NA 3          NA       NA
+   Anopheles gambiae               tp NA NA      NA 3          NA       NA
+   ci_upper
+         NA
+         NA
 
 ========================================================================
 Insecticide resistance  (analyze_resistance)
@@ -191,6 +210,9 @@ mortality by insecticide:
 temporal trend:
    year  n mean_mort
    2015 63      65.8
+
+note: a single year carries non-missing mortality (2015); no trend is estimable, and the figure
+      panel reports 'No temporal trend' rather than a line.
 
 ========================================================================
 Vector bionomics  (analyze_bionomics)
@@ -219,7 +241,28 @@ larval:
 ========================================================================
 Disease burden  (query_burden)
 ========================================================================
-(empty)
+rows:            9075
+years:           2015 - 2025
+locations:       825
+cell-years:      9075
+diseases:        MAL_PF
+location_class:  grid
+distinct cases:  8227
+cells at zero:   77
+
+by year:
+   year locations mean_cases
+   2015       825       2307
+   2016       825       2026
+   2017       825       1924
+   2018       825       1863
+   2019       825       1836
+   2020       825       2166
+   2021       825       2326
+   2022       825       2161
+   2023       825       1909
+   2024       825       1771
+   2025       825       1521
 
 ========================================================================
 Intervention summary  (analyze_intervention_summary)
@@ -245,7 +288,7 @@ error: Not enough data for seasonal analysis.
 Figures written (paths only, not embedded)
 ========================================================================
 fig_vector_seasonal:         /home/void/Documents/codes/vbd-cdm/data-analysis/outputs/analysis/figures/Case Study_vector_seasonal.png
-fig_vector_climate:          /home/void/Documents/codes/vbd-cdm/data-analysis/outputs/analysis/figures/Case Study_vector_climate_correlations.png, /home/void/Documents/codes/vbd-cdm/data-analysis/outputs/analysis/figures/Case Study_vector_climate_t2m.png, /home/void/Documents/codes/vbd-cdm/data-analysis/outputs/analysis/figures/Case Study_vector_climate_tp.png, /home/void/Documents/codes/vbd-cdm/data-analysis/outputs/analysis/figures/Case Study_vector_climate_by_group.png
+fig_vector_climate:          (none)
 fig_resistance:              /home/void/Documents/codes/vbd-cdm/data-analysis/outputs/analysis/figures/Case Study_resistance.png
 fig_bionomics:               /home/void/Documents/codes/vbd-cdm/data-analysis/outputs/analysis/figures/Case Study_bionomics.png
 fig_intervention_summary:    (none)

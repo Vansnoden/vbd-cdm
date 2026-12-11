@@ -64,7 +64,7 @@ cat("", file = out_path)
   if (is.null(x) || length(x) == 0) return("(none)")
   if (length(x) > 1) {
     return(paste0("[", length(x), " values: ",
-                  paste(head(x, 3), collapse = ", "),
+                  paste(utils::head(x, 3), collapse = ", "),
                   if (length(x) > 3) ", ..." else "", "]"))
   }
   if (is.na(x)) return("NA")
@@ -80,7 +80,7 @@ cat("", file = out_path)
   }
   n <- nrow(df)
   show <- min(n, max_rows)
-  out <- capture.output(
+  out <- utils::capture.output(
     print(as.data.frame(df[seq_len(show), , drop = FALSE]),
           row.names = FALSE, digits = 4)
   )
@@ -90,6 +90,13 @@ cat("", file = out_path)
 
 .has_error <- function(x) is.list(x) && !is.null(x$error)
 .get_error <- function(x) if (.has_error(x)) x$error else NULL
+
+# Count of distinct spatial units in a frame, or NA when it carries none.
+.n_units <- function(df) {
+  if (is.null(df) || !is.data.frame(df) || nrow(df) == 0) return(0L)
+  if (!"location_id" %in% names(df)) return(NA_integer_)
+  length(unique(df$location_id))
+}
 
 # ---------------------------------------------------------------------------
 # Load the bundle
@@ -118,7 +125,16 @@ res <- tryCatch(
   }
 )
 
-cfg <- res$cfg %||% list()
+# A bundle written before the support check lacks the verdict keys, and
+# !isTRUE(NULL) is TRUE: without this guard a stale cache prints as
+# estimable. The timestamp above is how to spot one.
+bundle_has_support <- !is.null(res$vc_opts) &&
+  !is.null((res$vector_climate %||% list())$support)
+
+cfg   <- res$cfg %||% list()
+ec    <- res$environment_cells
+bu    <- res$burden
+sg    <- res$site_grid
 
 # ---------------------------------------------------------------------------
 # 1. Scope
@@ -138,7 +154,7 @@ cfg <- res$cfg %||% list()
 
 opts <- res$vc_opts %||% list()
 if (length(opts)) {
-  .write("vector_climate   : min_n = ", .val(opts$min_n),
+  .write("test-size policy : min_n = ", .val(opts$min_n),
          ", min_sites = ", .val(opts$min_sites),
          ", max_grid_distance_km = ", .val(opts$max_grid_distance_km))
 }
@@ -163,7 +179,6 @@ if (!is.null(res$locations) && nrow(res$locations) > 0) {
 .write("Grid locations resolved:  ", nrow(res$grid_locations %||% data.frame()))
 
 .subsection("Site to grid-cell pairing")
-sg <- res$site_grid
 .write("input location_class    : site and occurrence rows only")
 .write("candidate cells         : grid rows only")
 .write("sites paired            : ", nrow(sg %||% data.frame()))
@@ -175,22 +190,41 @@ if (!is.null(sg) && nrow(sg) > 0) {
          .val(max(sg$grid_distance_km), digits = 3))
 }
 
-.avail <- function(label, df) {
+# `units` names what the distinct-count line refers to, so a cell count can
+# never print under a stream measured in sites and vice versa.
+.avail <- function(label, df, units = c("none", "sites", "cells")) {
+  units <- match.arg(units)
   n <- if (is.null(df)) 0L else nrow(df)
   .write(sprintf("%-26s %8d row(s)", paste0(label, ":"), n))
   if (n > 0 && "date" %in% names(df)) {
     rng <- range(df$date, na.rm = TRUE)
     .write(sprintf("%-26s %s to %s", "", format(rng[1]), format(rng[2])))
   }
+  if (units != "none" && n > 0 && "location_id" %in% names(df)) {
+    .write(sprintf("%-26s %8d %s", "", length(unique(df$location_id)),
+                   units))
+  }
 }
 
-.avail("vectors",          res$vectors)
-.avail("environment mean", res$environment)
-.avail("environment cells", res$environment_cells)
-.avail("resistance",       res$resistance)
-.avail("bionomics",        res$bionomics)
-.avail("cases",            res$cases)
-.avail("burden",           res$burden)
+.avail("vectors",           res$vectors, units = "sites")
+.avail("environment mean",  res$environment, units = "none")
+
+# The row count of the wide mean frame cannot reveal how many cells backed
+# it, because AVG collapsed that dimension. The count travels as an
+# attribute from query_environment().
+cov <- attr(res$environment, "cell_coverage")
+if (!is.null(cov)) {
+  .write(sprintf("%-26s %8d of %d cell(s) contributing", "",
+                 cov[["contributing"]], cov[["requested"]]))
+} else {
+  .write(sprintf("%-26s %s", "", "(cell coverage not recorded; re-run tar_make())"))
+}
+
+.avail("environment cells", ec, units = "cells")
+.avail("resistance",        res$resistance, units = "sites")
+.avail("bionomics",         res$bionomics, units = "sites")
+.avail("cases",             res$cases, units = "sites")
+.avail("burden",            bu, units = "cells")
 
 .write("")
 .write("cases_available:         ", isTRUE(res$cases_available))
@@ -205,6 +239,34 @@ if (!is.null(res$qa) && !is.null(res$qa$grid_scope)) {
 }
 if (!is.null(res$qa) && !is.null(res$qa$site_pairing)) {
   .print_df(res$qa$site_pairing, caption = "\nSite pairing:")
+}
+
+# Spatial support decides which associations are estimable at all, so the
+# three streams are tabulated side by side rather than left in separate
+# row counts. A joint analysis needs a non-empty intersection, and that is
+# not visible from any single stream's total.
+.subsection("Spatial support by data stream")
+
+streams <- tibble::tibble(
+  stream    = c("vectors", "environment", "burden"),
+  rows      = c(if (is.null(res$vectors)) 0L else nrow(res$vectors),
+                if (is.null(ec)) 0L else nrow(ec),
+                if (is.null(bu)) 0L else nrow(bu)),
+  units     = c(.n_units(res$vectors), .n_units(ec), .n_units(bu)),
+  unit_type = c("sites", "grid cells", "grid cells")
+)
+.print_df(streams)
+
+if (!is.null(sg) && nrow(sg) > 0 && !is.null(bu)) {
+  vec_cells <- unique(sg$grid_location_id)
+  bu_cells  <- unique(bu$location_id)
+  .write("")
+  .write("vector pairing cells:     ", length(vec_cells))
+  .write("cells also in burden:     ",
+         length(intersect(vec_cells, bu_cells)))
+  .write("cells also with climate:  ",
+         if (is.null(ec)) NA_integer_ else
+           length(intersect(vec_cells, unique(ec$location_id))))
 }
 
 # ---------------------------------------------------------------------------
@@ -245,6 +307,9 @@ if (.has_error(vc)) {
   s <- vc$summary %||% list()
   .write("total pairs:       ", .val(s$total_observations))
   .write("spatial units:     ", .val(s$n_spatial_units))
+  .write("cells with vectors:", .val(s$n_vector_cells))
+  .write("cells with climate:", .val(s$n_climate_cells))
+  .write("cells in both:     ", .val(s$n_joined_cells))
   .write("date range:        ",
          paste(format(s$date_range), collapse = " to "))
   .write("mean_vector:       ", .val(s$mean_vector))
@@ -257,12 +322,17 @@ if (.has_error(vc)) {
   # The verdict comes before any coefficient. A refused estimate printed
   # underneath a table of numbers reads as a result.
   .write("")
-  .write("estimable:         ", !isTRUE(vc$insufficient))
-  if (isTRUE(vc$insufficient)) {
-    .write("")
-    .write("  NO COEFFICIENT IS REPORTED FOR THIS STUDY.")
-    .write("  ", vc$insufficient_reason)
-    .write("")
+  if (bundle_has_support) {
+    .write("estimable:         ", !isTRUE(vc$insufficient))
+    if (isTRUE(vc$insufficient)) {
+      .write("")
+      .write("  NO COEFFICIENT IS REPORTED FOR THIS STUDY.")
+      .write("  ", vc$insufficient_reason)
+      .write("")
+    }
+  } else {
+    .write("estimable:         (unknown: bundle predates the support check)")
+    .write("  Re-run targets::tar_make() and this script.")
   }
   
   .print_df(vc$correlations,
@@ -296,6 +366,12 @@ if (.has_error(rs)) {
   .print_df(rs$status_by_class,          caption = "\nstatus by chemical class:")
   .print_df(rs$mortality_by_insecticide, caption = "\nmortality by insecticide:")
   .print_df(rs$temporal,                 caption = "\ntemporal trend:")
+  if (!is.null(rs$temporal) && nrow(rs$temporal) == 1) {
+    .write("")
+    .write("note: a single year carries non-missing mortality (",
+           rs$temporal$year, "); no trend is estimable, and the figure")
+    .write("      panel reports 'No temporal trend' rather than a line.")
+  }
 }
 
 # ---------------------------------------------------------------------------
@@ -320,7 +396,6 @@ if (.has_error(bs)) {
 
 .section("Disease burden  (query_burden)")
 
-bu <- res$burden
 if (is.null(bu) || !is.data.frame(bu) || nrow(bu) == 0) {
   .write("(empty)")
 } else {
@@ -328,14 +403,21 @@ if (is.null(bu) || !is.data.frame(bu) || nrow(bu) == 0) {
   .write("years:           ",
          paste(range(bu$year, na.rm = TRUE), collapse = " - "))
   .write("locations:       ", length(unique(bu$location_id)))
+  .write("cell-years:      ",
+         length(unique(paste(bu$location_id, bu$year))))
   .write("diseases:        ", .val(unique(bu$disease_code)))
   if ("location_class" %in% names(bu)) {
     .write("location_class:  ", .val(unique(bu$location_class)))
   }
+  if ("cases_mean" %in% names(bu)) {
+    .write("distinct cases:  ", length(unique(bu$cases_mean)))
+    .write("cells at zero:   ",
+           length(unique(bu$location_id[bu$cases_mean == 0])))
+  }
   .print_df(
     bu |>
       dplyr::group_by(.data$year) |>
-      dplyr::summarise(locations = dplyr::n(),
+      dplyr::summarise(locations  = dplyr::n(),
                        mean_cases = mean(.data$cases_mean, na.rm = TRUE),
                        .groups = "drop"),
     caption = "\nby year:"
@@ -411,7 +493,8 @@ if (.has_error(se)) {
   if (is.null(se$decomposition)) {
     .write("decomposition:  (none)")
   } else {
-    freq <- tryCatch(frequency(se$decomposition$x), error = function(e) NA)
+    freq <- tryCatch(stats::frequency(se$decomposition$x),
+                     error = function(e) NA)
     .write("decomposition:  ", class(se$decomposition)[1],
            " (frequency = ", freq, ")")
   }

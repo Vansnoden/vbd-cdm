@@ -474,19 +474,12 @@ query_vectors <- function(cfg, location_ids = NULL, species_filter = NULL) {
 # ---------------------------------------------------------------------------
 # Environment
 # ---------------------------------------------------------------------------
-
 #' Environment in wide format: one row per date, one column per variable.
 #'
-#' Aggregated **in SQL** to the spatial mean per (date, variable). The previous
-#' version selected every grid-cell row and pivoted in R — 2338 cells x ~4000
-#' days x 2 variables is ~19M rows and several GB, for 8036 distinct values.
-#' The mean is identical either way.
-#'
-#' This is a mean over the grid cells in scope. Pass one cell to `location_ids`
-#' for a per-site series, or use `query_environment_cells()`.
-#'
-#' Aborts if any requested variable is entirely absent, so a partial miss
-#' surfaces here rather than as an opaque `all_of()` error downstream.
+#' Aggregated in SQL to the spatial mean per (date, variable). The number of
+#' contributing grid cells travels as an attribute, because a mean over 24
+#' pixels and a mean over 849 are different quantities and the row count
+#' cannot distinguish them.
 #'
 #' @export
 query_environment <- function(cfg, location_ids = NULL) {
@@ -495,6 +488,35 @@ query_environment <- function(cfg, location_ids = NULL) {
   yf      <- .year_filter(cfg, list(), alias = "t")
   
   params <- c(loc$params, as.list(cfg$env_variables), yf$params)
+  
+  scope_sql <- glue::glue("
+    SELECT COUNT(DISTINCT e.location_id) AS n_cells
+    FROM fact_environment e
+    JOIN dim_time t ON e.date_id = t.date_id
+    WHERE 1=1
+      {loc$sql}
+      AND e.variable IN ({.placeholders(length(cfg$env_variables))})
+      {yf$sql}
+  ")
+  scope     <- cdm_query_cfg(cfg, scope_sql, params)
+  n_cells   <- if (nrow(scope) > 0) as.integer(scope$n_cells[[1]]) else 0L
+  requested <- length(unique(location_ids[!is.na(location_ids)]))
+  
+  cli::cli_inform(paste0(
+    "Climate: ", n_cells, " of ", requested, " requested grid cell(s) carry ",
+    paste(cfg$env_variables, collapse = " and "), " for ",
+    cfg$start_year, "-", cfg$end_year, "."))
+  
+  if (requested > 0 && n_cells > 0 && n_cells < ceiling(0.5 * requested)) {
+    cli::cli_warn(c(
+      paste0("Environment covers only ", n_cells, " of ", requested,
+             " grid cell(s) in scope."),
+      "!" = paste0("The spatial mean is an average over ", n_cells,
+                   " pixel(s), not over the study area."),
+      "i" = paste0("fact_environment holds a sparse scatter of cells; ",
+                   "this is the C13 scope, not a query fault.")
+    ))
+  }
   
   sql <- glue::glue("
     SELECT t.date       AS date,
@@ -518,9 +540,7 @@ query_environment <- function(cfg, location_ids = NULL) {
       "query_environment() returned no rows.",
       "i" = paste0("env_variables = ", .fmt_vals(cfg$env_variables)),
       "i" = paste0(length(location_ids), " grid location(s) in scope."),
-      "i" = paste0(
-        "Check: SELECT variable, COUNT(*) FROM fact_environment GROUP BY variable;"
-      )
+      "i" = "Check: SELECT variable, COUNT(*) FROM fact_environment GROUP BY variable;"
     ))
   }
   df$date <- as.Date(df$date)
@@ -531,22 +551,20 @@ query_environment <- function(cfg, location_ids = NULL) {
     cli::cli_abort(c(
       "query_environment() returned no rows for some requested variables.",
       "!" = paste0("Missing:  ", .fmt_vals(missing_vars)),
-      "i" = paste0("Requested: ", .fmt_vals(cfg$env_variables)),
-      "i" = paste0("Present:   ", .fmt_vals(sort(present_vars))),
-      "i" = paste0(
-        "Run `SELECT DISTINCT variable FROM fact_environment;` and adjust ",
-        "`env_variables` in config.yml."
-      )
+      "i" = paste0("Present:  ", .fmt_vals(sort(present_vars))),
+      "i" = "Adjust `env_variables` in config.yml."
     ))
   }
   
-  tidyr::pivot_wider(
+  out <- tidyr::pivot_wider(
     df,
     id_cols     = c(date, year, month),
     names_from  = variable,
     values_from = value,
     values_fn   = mean
   )
+  attr(out, "cell_coverage") <- c(contributing = n_cells, requested = requested)
+  out
 }
 
 #' Environment per grid cell, long format, one row per cell-date-variable.
