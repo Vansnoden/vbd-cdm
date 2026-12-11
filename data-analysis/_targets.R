@@ -59,9 +59,9 @@ sanitize_for_quarto <- function(x) {
 # ---------------------------------------------------------------------------
 # Config construction
 #
-# `vbd-cdm-analysis:` is read via read_cfg() / read_cfg_opt() (defined in
-# R/config.R). The sibling `database:` block is read with read_db_block()
-# and resolved into (db_path, db_url) by resolve_database().
+# `vbd-cdm-analysis:` is read via read_cfg() / read_cfg_opt(). The sibling
+# `database:` block is read with read_db_block() and resolved by
+# resolve_database().
 # ---------------------------------------------------------------------------
 
 db <- resolve_database(read_db_block())
@@ -92,6 +92,10 @@ vc_opts <- list(
   min_n                = as.integer(read_cfg_opt("vector_climate_min_n", 24L)),
   min_sites            = as.integer(read_cfg_opt("vector_climate_min_sites", 3L)),
   max_grid_distance_km = as.numeric(read_cfg_opt("grid_match_max_distance_km", 10))
+)
+
+vb_opts <- list(
+  min_cells = as.integer(read_cfg_opt("vector_burden_min_cells", 5L))
 )
 
 # ---------------------------------------------------------------------------
@@ -163,8 +167,8 @@ list(
     )
   ),
   
-  # An empty pairing is a scope error, not a null result: without it the
-  # climate analysis silently falls back to the spatial mean.
+  # An empty pairing is a scope error, not a null result: without it both
+  # joint analyses silently fall back to pooled means.
   tar_target(
     site_grid_validated,
     {
@@ -325,6 +329,19 @@ list(
     )
   ),
   
+  # The one joint analysis the inventory supports: 62 of the 64 sampled cells
+  # carry modelled burden. Climate does not intersect vectors, so no
+  # three-way analysis exists.
+  tar_target(
+    vector_burden,
+    analyze_vector_burden(
+      vectors   = vectors_validated,
+      site_grid = site_grid_validated,
+      burden    = burden,
+      min_cells = vb_opts$min_cells
+    )
+  ),
+  
   tar_target(
     resistance_summary,
     analyze_resistance(resistance)
@@ -392,6 +409,11 @@ list(
   ),
   
   tar_target(
+    fig_vector_burden,
+    plot_vector_burden(vector_burden, cfg$study_name, fig_dir)
+  ),
+  
+  tar_target(
     fig_resistance,
     plot_resistance(resistance_summary, cfg$study_name, fig_dir)
   ),
@@ -440,6 +462,7 @@ list(
     list(
       cfg                      = cfg,
       vc_opts                  = vc_opts,
+      vb_opts                  = vb_opts,
       locations                = locations,
       grid_locations           = grid_locations,
       location_centroids       = location_centroids,
@@ -452,6 +475,7 @@ list(
       bionomics                = bionomics,
       vector_seasonal          = vector_seasonal,
       vector_climate           = vector_climate,
+      vector_burden            = vector_burden,
       resistance_summary       = resistance_summary,
       bionomics_summary        = bionomics_summary,
       intervention_summary     = intervention_summary,
@@ -465,6 +489,7 @@ list(
       qa                       = qa,
       fig_vector_seasonal      = fig_vector_seasonal,
       fig_vector_climate       = fig_vector_climate,
+      fig_vector_burden        = fig_vector_burden,
       fig_resistance           = fig_resistance,
       fig_bionomics            = fig_bionomics,
       fig_intervention_summary = fig_intervention_summary,

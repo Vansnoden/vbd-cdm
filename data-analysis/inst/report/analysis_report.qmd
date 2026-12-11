@@ -27,8 +27,6 @@ res <- readRDS(params$results_path)
 err_of <- function(x) if (is.list(x) && !is.null(x$error)) x$error else NULL
 
 # Emit raw markdown from inside an R chunk without knitr escaping it.
-# Use this instead of cat() for any string that should render as markdown
-# (italics, bold, blockquotes, headings, links).
 md <- function(...) {
   knitr::asis_output(paste0(..., collapse = ""))
 }
@@ -38,9 +36,14 @@ note <- function(...) {
   md("_", paste0(..., collapse = ""), "_\n")
 }
 
+# Render a refusal in a blockquote, so it reads as a statement rather than as
+# a missing table.
+warn_block <- function(text) {
+  md("> ", gsub("\n", "\n> ", paste0(text, collapse = "")), "\n")
+}
+
 # Resolve a stored figure path to an absolute path Quarto can find, regardless
-# of the working directory Quarto happens to be rendering from. Accepts a
-# character vector, returns a character vector of the same length.
+# of the working directory Quarto happens to be rendering from.
 abs_fig <- function(p) {
   if (!is.character(p) || length(p) == 0) return(character())
   p <- p[!is.na(p) & nzchar(p)]
@@ -48,9 +51,9 @@ abs_fig <- function(p) {
   vapply(
     p,
     function(x) {
-      if (fs::file_exists(x))      return(normalizePath(x, mustWork = TRUE))
+      if (fs::file_exists(x))    return(normalizePath(x, mustWork = TRUE))
       cand <- here::here(x)
-      if (fs::file_exists(cand))   return(normalizePath(cand, mustWork = TRUE))
+      if (fs::file_exists(cand)) return(normalizePath(cand, mustWork = TRUE))
       x
     },
     character(1),
@@ -58,9 +61,14 @@ abs_fig <- function(p) {
   )
 }
 
-# Absolute path to the figures directory, for the sections that reconstruct
-# paths by convention rather than pulling them from `res$fig_*`.
 fig_dir <- here::here(cfg$output_dir %||% "outputs/analysis", "figures")
+
+# Distinct spatial units in a frame, or NA when it carries no location_id.
+n_units <- function(df) {
+  if (is.null(df) || !is.data.frame(df) || nrow(df) == 0) return(0L)
+  if (!"location_id" %in% names(df)) return(NA_integer_)
+  length(unique(df$location_id))
+}
 ```
 
 ## Scope
@@ -84,6 +92,94 @@ if (!is.null(qa) && is.data.frame(qa$tables) && nrow(qa$tables) > 0) {
 if (!isTRUE(res$cases_available)) {
   md("> **Note:** `fact_disease_case` contains no observed case rows for this ",
      "study area. Case-based analyses are reported as contextual only.\n")
+}
+```
+
+## Spatial support
+
+Which questions can be answered is decided by how much the streams overlap,
+not by how many rows each holds. The three are tabulated together because no
+single stream's total reveals an intersection.
+
+```{r}
+support <- tibble::tibble(
+  stream  = c("Vectors", "Environment", "Modelled burden"),
+  records = c(nrow(res$vectors %||% data.frame()),
+              nrow(res$environment_cells %||% data.frame()),
+              nrow(res$burden %||% data.frame())),
+  units   = c(n_units(res$vectors),
+              n_units(res$environment_cells),
+              n_units(res$burden)),
+  unit    = c("sampling sites", "grid cells", "grid cells")
+)
+
+support |>
+  gt::gt() |>
+  gt::tab_header(title = "Data held per stream") |>
+  gt::fmt_number(columns = records, sep_mark = ",") |>
+  gt::fmt_number(columns = units, sep_mark = ",")
+```
+
+```{r}
+sg <- res$site_grid
+if (is.data.frame(sg) && nrow(sg) > 0) {
+  tibble::tibble(
+    measure = c("Sampling sites paired to a grid cell",
+                "Distinct grid cells involved",
+                "Median pairing distance (km)",
+                "Maximum pairing distance (km)"),
+    value = c(format(nrow(sg), big.mark = ","),
+              format(length(unique(sg$grid_location_id)), big.mark = ","),
+              formatC(stats::median(sg$grid_distance_km),
+                      format = "f", digits = 2),
+              formatC(max(sg$grid_distance_km), format = "f", digits = 2))
+  ) |>
+    gt::gt() |>
+    gt::tab_header(title = "Site to grid-cell pairing")
+} else {
+  note("No site-to-grid pairing was recorded.")
+}
+```
+
+```{r}
+wk_cov <- function(df, col = "location_id") {
+  if (is.null(df) || !is.data.frame(df) || nrow(df) == 0) return(character())
+  if (!col %in% names(df)) return(character())
+  unique(df[[col]])
+}
+
+vec_cells <- wk_cov(res$site_grid, "grid_location_id")
+env_cells <- wk_cov(res$environment_cells)
+bur_cells <- wk_cov(res$burden)
+
+if (length(vec_cells) > 0) {
+  tibble::tibble(
+    overlap = c("Vector cells also carrying climate",
+                "Vector cells also carrying burden",
+                "Climate cells also carrying burden",
+                "Cells carrying all three"),
+    cells = c(length(intersect(vec_cells, env_cells)),
+              length(intersect(vec_cells, bur_cells)),
+              length(intersect(env_cells, bur_cells)),
+              length(Reduce(intersect,
+                            list(vec_cells, env_cells, bur_cells))))
+  ) |>
+    gt::gt() |>
+    gt::tab_header(title = "Stream overlap at grid-cell level") |>
+    gt::fmt_number(columns = cells, sep_mark = ",")
+} else {
+  note("No vector cells recorded; overlap cannot be computed.")
+}
+```
+
+```{r}
+cov <- attr(res$environment, "cell_coverage")
+if (!is.null(cov)) {
+  md("The pooled environment series averages **", cov[["contributing"]],
+     "** of **", cov[["requested"]], "** requested grid cells.\n")
+} else {
+  note("Environment cell coverage was not recorded in this bundle; ",
+       "re-run tar_make() so query_environment() attaches it.")
 }
 ```
 
@@ -115,24 +211,74 @@ if (length(p) >= 1 && file.exists(p[1])) {
 vc <- res$vector_climate
 if (!is.null(err_of(vc))) {
   note("Vector–climate analysis did not run: ", err_of(vc))
+} else if (isTRUE(vc$insufficient)) {
+  warn_block(c(
+    "**No vector–climate coefficient is reported for this study.**\n\n",
+    vc$insufficient_reason,
+    "\n\nThis is a limitation of data support, not evidence of no ",
+    "association. The bounds below are the reason."
+  ))
 } else if (is.data.frame(vc$correlations) && nrow(vc$correlations) > 0) {
-  vc$correlations |> gt::gt() |>
+  vc$correlations |>
+    gt::gt() |>
     gt::tab_header(title = "Pearson correlations (monthly)")
 } else {
   note("No vector–climate correlations available.")
 }
 ```
 
+```{r}
+vc <- res$vector_climate
+if (is.list(vc) && !is.null(vc$summary)) {
+  s <- vc$summary
+  tibble::tibble(
+    quantity = c("Sampling periods in the vector series",
+                 "Cells carrying vector observations",
+                 "Cells carrying climate",
+                 "Cells carrying both",
+                 "Paired site-months",
+                 "Threshold (min_n)",
+                 "Threshold (min_sites)",
+                 "Temporal bound binding",
+                 "Coverage bound binding"),
+    value = c(format(s$n_vector_periods %||% NA),
+              format(s$n_vector_cells %||% NA),
+              format(s$n_climate_cells %||% NA),
+              format(s$n_joined_cells %||% NA),
+              format(s$total_observations %||% NA),
+              format(s$min_n %||% NA),
+              format(s$min_sites %||% NA),
+              as.character(isTRUE(s$temporal_bound)),
+              as.character(isTRUE(s$coverage_bound)))
+  ) |>
+    gt::gt() |>
+    gt::tab_header(title = "Estimability bounds")
+} else {
+  note("No support summary available.")
+}
+```
+
 ```{r, fig.width=12, fig.height=4}
-p <- file.path(fig_dir,
-               glue("{cfg$study_name}_vector_climate_correlations.png"))
-if (file.exists(p)) knitr::include_graphics(p)
+if (is.list(vc) && !isTRUE(vc$insufficient)) {
+  p <- file.path(fig_dir,
+                 glue("{cfg$study_name}_vector_climate_correlations.png"))
+  if (file.exists(p)) {
+    knitr::include_graphics(p)
+  } else {
+    note("Correlation summary figure not written.")
+  }
+} else {
+  note("Correlation summary figure suppressed: no coefficient was estimated.")
+}
 ```
 
 ```{r, fig.width=12, fig.height=10, fig.align='center', out.width='100%'}
 vc <- res$vector_climate
-if (!is.null(err_of(vc)) || is.null(vc$climate_variables)) {
+shown <- 0L
+if (!is.null(err_of(vc))) {
   note("No per-variable figures available.")
+} else if (isTRUE(vc$insufficient)) {
+  note("Per-variable figures suppressed: no coefficient was estimated.")
 } else {
   for (v in vc$climate_variables) {
     p <- file.path(fig_dir,
@@ -140,8 +286,107 @@ if (!is.null(err_of(vc)) || is.null(vc$climate_variables)) {
     if (file.exists(p)) {
       md(sprintf("\n\n### %s\n\n", v))
       knitr::include_graphics(p)
+      shown <- shown + 1L
     }
   }
+  if (shown == 0L) note("No per-variable figure files were found.")
+}
+```
+
+```{r, fig.width=10, fig.height=4.5, fig.align='center', out.width='100%'}
+p <- file.path(fig_dir,
+               glue("{cfg$study_name}_vector_climate_sites.png"))
+if (file.exists(p)) {
+  knitr::include_graphics(p)
+} else {
+  note("No per-cell correlation distribution available: no grid cell ",
+       "reached the paired-month threshold.")
+}
+```
+
+## Vector abundance and modelled burden
+
+Vectors are the only stream that intersects modelled burden at cell level, so
+this is the one joint analysis the inventory supports. Burden is annual and
+collections are occasional, which makes the cell-year the shared unit. The
+within-year rank correlation is the primary estimator, because each cell
+enters once per year; the pooled figure counts well-sampled cells several
+times and is descriptive only.
+
+```{r}
+vb <- res$vector_burden
+if (!is.null(err_of(vb))) {
+  note("Vector–burden analysis did not run: ", err_of(vb))
+} else if (is.data.frame(vb$coverage) && nrow(vb$coverage) > 0) {
+  vb$coverage |>
+    gt::gt() |>
+    gt::tab_header(title = "Cells carrying both vector and burden data") |>
+    gt::fmt_number(columns = cells, sep_mark = ",")
+} else {
+  note("No coverage summary available.")
+}
+```
+
+```{r}
+vb <- res$vector_burden
+if (is.list(vb) && is.data.frame(vb$by_year) && nrow(vb$by_year) > 0) {
+  vb$by_year |>
+    dplyr::mutate(reportable = ifelse(reportable, "yes", "no")) |>
+    dplyr::select(year, cells, n_used, rho, p, reportable) |>
+    gt::gt() |>
+    gt::tab_header(title = "Within-year Spearman rank correlation") |>
+    gt::fmt_number(columns = c(rho, p), decimals = 3) |>
+    gt::sub_missing(missing_text = "not estimated")
+} else {
+  note("No within-year estimates available.")
+}
+```
+
+```{r}
+vb <- res$vector_burden
+if (is.list(vb) && is.data.frame(vb$by_year)) {
+  signs <- stats::na.omit(vb$by_year$rho)
+  if (length(signs) > 1 && length(unique(sign(signs))) > 1) {
+    warn_block(c(
+      "**The years disagree in sign, so no single vector–burden effect is ",
+      "estimable.**\n\n",
+      "Reportable years give rho = ",
+      paste(formatC(signs, digits = 2, format = "f"), collapse = ", "),
+      ". No year reaches p < 0.05. The per-year estimates are the result; ",
+      "their disagreement is reported rather than averaged away, because the ",
+      "cells sampled differ between years and the sampled composition is not ",
+      "balanced across time."
+    ))
+  } else if (length(signs) > 0) {
+    md("Reportable years give rho = ",
+       paste(formatC(signs, digits = 2, format = "f"), collapse = ", "),
+       ".\n")
+  } else {
+    note(if (is.null(vb$reason) || is.na(vb$reason))
+           "No year reached the minimum cell count."
+         else vb$reason)
+  }
+}
+```
+
+```{r}
+vb <- res$vector_burden
+if (is.list(vb) && !is.null(vb$pooled) && !is.na(vb$pooled$rho)) {
+  md("Pooled over all cell-years, rho = **",
+     formatC(vb$pooled$rho, digits = 3, format = "f"),
+     "** (p = ", formatC(vb$pooled$p, digits = 3, format = "f"),
+     ", n = ", vb$pooled$n, "). This value counts cells sampled in several ",
+     "years more than once and is not an independent-sample estimate; it is ",
+     "reported for completeness, not as the finding.\n")
+}
+```
+
+```{r, fig.width=12, fig.height=5.5, fig.align='center', out.width='100%'}
+p <- abs_fig(res$fig_vector_burden)
+if (length(p) >= 1 && file.exists(p[1])) {
+  knitr::include_graphics(p[1])
+} else {
+  note("No vector–burden figure available.")
 }
 ```
 
@@ -156,6 +401,20 @@ if (!is.null(err_of(rs))) {
     gt::tab_header(title = "Resistance status by chemical class")
 } else {
   note("No classified resistance status available.")
+}
+```
+
+```{r}
+rs <- res$resistance_summary
+if (is.list(rs) && is.data.frame(rs$temporal) && nrow(rs$temporal) == 1) {
+  md("> Mortality is recorded for a single year (", rs$temporal$year,
+     ", ", format(rs$temporal$n, big.mark = ","), " of the ",
+     format(rs$n_observations, big.mark = ","),
+     " bioassays); no temporal trend is estimable and the panel below ",
+     "reports this.\n")
+} else if (is.list(rs) && is.data.frame(rs$temporal) &&
+           nrow(rs$temporal) > 0) {
+  rs$temporal |> gt::gt() |> gt::tab_header(title = "Mortality by year")
 }
 ```
 
@@ -190,9 +449,7 @@ if (!is.null(err_of(bs))) {
       any_shown <- TRUE
     }
   }
-  if (!any_shown) {
-    note("No bionomics distributions available.")
-  }
+  if (!any_shown) note("No bionomics distributions available.")
 }
 ```
 
@@ -205,6 +462,46 @@ if (length(p) >= 1 && file.exists(p[1])) {
 }
 ```
 
+## Modelled disease burden
+
+```{r}
+bu <- res$burden
+if (is.null(bu) || !is.data.frame(bu) || nrow(bu) == 0) {
+  note("No modelled burden rows present for this study area.")
+} else {
+  tibble::tibble(
+    measure = c("Records", "Cells", "Years", "Cell-years", "Diseases",
+                "Cell-years at zero cases"),
+    value = c(format(nrow(bu), big.mark = ","),
+              format(length(unique(bu$location_id)), big.mark = ","),
+              paste(range(bu$year, na.rm = TRUE), collapse = " to "),
+              format(length(unique(paste(bu$location_id, bu$year))),
+                     big.mark = ","),
+              paste(unique(bu$disease_code), collapse = ", "),
+              format(sum(bu$cases_mean == 0, na.rm = TRUE), big.mark = ","))
+  ) |>
+    gt::gt() |>
+    gt::tab_header(title = "Modelled burden coverage")
+}
+```
+
+```{r}
+bu <- res$burden
+if (is.data.frame(bu) && nrow(bu) > 0) {
+  bu |>
+    dplyr::group_by(year) |>
+    dplyr::summarise(cells = dplyr::n(),
+                     mean_cases = mean(cases_mean, na.rm = TRUE),
+                     max_cases = max(cases_mean, na.rm = TRUE),
+                     .groups = "drop") |>
+    gt::gt() |>
+    gt::tab_header(title = "Modelled burden by year") |>
+    gt::fmt_number(columns = cells, sep_mark = ",") |>
+    gt::fmt_number(columns = c(mean_cases, max_cases), decimals = 1,
+                   sep_mark = ",")
+}
+```
+
 ## Interventions
 
 ```{r}
@@ -214,7 +511,8 @@ if (!is.null(err_of(iv))) {
 } else if (is.data.frame(iv$by_type) && nrow(iv$by_type) > 0) {
   iv$by_type |> gt::gt() |> gt::tab_header(title = "Interventions by type")
 } else {
-  note("No interventions recorded for this study area.")
+  note("No interventions recorded for this study area. fact_intervention is ",
+       "schema-reserved and this case study does not populate it.")
 }
 ```
 
@@ -293,8 +591,7 @@ if (!isTRUE(res$cases_available)) {
 
 ```{r, fig.width=12, fig.height=5}
 p <- abs_fig(res$fig_seasonal)
-if (isTRUE(res$cases_available) &&
-    length(p) >= 1 && file.exists(p[1])) {
+if (isTRUE(res$cases_available) && length(p) >= 1 && file.exists(p[1])) {
   knitr::include_graphics(p[1])
 }
 ```

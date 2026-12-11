@@ -131,10 +131,10 @@ res <- tryCatch(
 bundle_has_support <- !is.null(res$vc_opts) &&
   !is.null((res$vector_climate %||% list())$support)
 
-cfg   <- res$cfg %||% list()
-ec    <- res$environment_cells
-bu    <- res$burden
-sg    <- res$site_grid
+cfg <- res$cfg %||% list()
+ec  <- res$environment_cells
+bu  <- res$burden
+sg  <- res$site_grid
 
 # ---------------------------------------------------------------------------
 # 1. Scope
@@ -157,6 +157,10 @@ if (length(opts)) {
   .write("test-size policy : min_n = ", .val(opts$min_n),
          ", min_sites = ", .val(opts$min_sites),
          ", max_grid_distance_km = ", .val(opts$max_grid_distance_km))
+}
+vbo <- res$vb_opts %||% list()
+if (length(vbo)) {
+  .write("burden policy    : vector_burden_min_cells = ", .val(vbo$min_cells))
 }
 
 # ---------------------------------------------------------------------------
@@ -217,7 +221,8 @@ if (!is.null(cov)) {
   .write(sprintf("%-26s %8d of %d cell(s) contributing", "",
                  cov[["contributing"]], cov[["requested"]]))
 } else {
-  .write(sprintf("%-26s %s", "", "(cell coverage not recorded; re-run tar_make())"))
+  .write(sprintf("%-26s %s", "",
+                 "(cell coverage not recorded; re-run tar_make())"))
 }
 
 .avail("environment cells", ec, units = "cells")
@@ -310,6 +315,7 @@ if (.has_error(vc)) {
   .write("cells with vectors:", .val(s$n_vector_cells))
   .write("cells with climate:", .val(s$n_climate_cells))
   .write("cells in both:     ", .val(s$n_joined_cells))
+  .write("sampling periods:  ", .val(s$n_vector_periods))
   .write("date range:        ",
          paste(format(s$date_range), collapse = " to "))
   .write("mean_vector:       ", .val(s$mean_vector))
@@ -318,6 +324,10 @@ if (.has_error(vc)) {
   .write("min_n:             ", .val(s$min_n))
   .write("min_sites:         ", .val(s$min_sites))
   .write("p-value basis:     ", .val(s$p_value_basis))
+  .write("temporal bound:    ", .val(s$temporal_bound),
+         "   (sampling periods below min_n)")
+  .write("coverage bound:    ", .val(s$coverage_bound),
+         "   (cells carrying both streams below cells with vectors)")
   
   # The verdict comes before any coefficient. A refused estimate printed
   # underneath a table of numbers reads as a result.
@@ -352,7 +362,59 @@ if (.has_error(vc)) {
 }
 
 # ---------------------------------------------------------------------------
-# 5. Insecticide resistance
+# 5. Vector-burden associations
+# ---------------------------------------------------------------------------
+
+.section("Vector-burden associations  (analyze_vector_burden)")
+
+vb <- res$vector_burden
+if (.has_error(vb)) {
+  .write("error: ", .get_error(vb))
+} else if (is.list(vb)) {
+  .print_df(vb$coverage, caption = "coverage:")
+  s <- vb$summary %||% list()
+  .write("")
+  .write("panel rows:        ", .val(s$panel_rows))
+  .write("cells:             ", .val(s$n_cells))
+  .write("years:             ", .val(s$years))
+  .write("min_cells:         ", .val(s$min_cells))
+  .write("reportable years:  ", .val(s$reportable_years))
+  .write("abundance basis:   ", .val(s$abundance_basis))
+  .write("design:            ", .val(s$design))
+  
+  .write("")
+  .write("sufficient:        ", isTRUE(vb$sufficient))
+  if (!isTRUE(vb$sufficient)) {
+    .write("")
+    .write("  NO WITHIN-YEAR ASSOCIATION IS REPORTED.")
+    .write("  ", vb$reason)
+    .write("")
+  }
+  
+  .print_df(vb$by_year,
+            caption = "\nwithin-year Spearman rho (primary estimator):")
+  
+  # Sign disagreement is the finding, not a footnote: it means no single
+  # effect is estimable and the per-year values must be quoted instead.
+  signs <- vb$by_year$rho[!is.na(vb$by_year$rho)]
+  if (length(signs) > 1 && length(unique(sign(signs))) > 1) {
+    .write("")
+    .write("  sign disagreement across years: rho = ",
+           paste(formatC(signs, digits = 3, format = "f"), collapse = ", "))
+    .write("  No single effect is estimable; quote the per-year values.")
+  }
+  
+  .print_df(
+    tibble::tibble(
+      quantity = c("rho", "p", "n"),
+      value = c(.val(vb$pooled$rho), .val(vb$pooled$p), .val(vb$pooled$n))
+    ),
+    caption = "\npooled cell-year rho (descriptive; cells repeat across years):"
+  )
+}
+
+# ---------------------------------------------------------------------------
+# 6. Insecticide resistance
 # ---------------------------------------------------------------------------
 
 .section("Insecticide resistance  (analyze_resistance)")
@@ -368,14 +430,14 @@ if (.has_error(rs)) {
   .print_df(rs$temporal,                 caption = "\ntemporal trend:")
   if (!is.null(rs$temporal) && nrow(rs$temporal) == 1) {
     .write("")
-    .write("note: a single year carries non-missing mortality (",
-           rs$temporal$year, "); no trend is estimable, and the figure")
-    .write("      panel reports 'No temporal trend' rather than a line.")
+    .write("note: only ", rs$temporal$year, " carries non-missing mortality (",
+           rs$temporal$n, " assay(s)); no trend is estimable and the")
+    .write("      figure panel reports 'No temporal trend' rather than a line.")
   }
 }
 
 # ---------------------------------------------------------------------------
-# 6. Bionomics
+# 7. Bionomics
 # ---------------------------------------------------------------------------
 
 .section("Vector bionomics  (analyze_bionomics)")
@@ -391,7 +453,7 @@ if (.has_error(bs)) {
 }
 
 # ---------------------------------------------------------------------------
-# 7. Burden
+# 8. Burden
 # ---------------------------------------------------------------------------
 
 .section("Disease burden  (query_burden)")
@@ -425,7 +487,7 @@ if (is.null(bu) || !is.data.frame(bu) || nrow(bu) == 0) {
 }
 
 # ---------------------------------------------------------------------------
-# 8. Interventions
+# 9. Interventions
 # ---------------------------------------------------------------------------
 
 .section("Intervention summary  (analyze_intervention_summary)")
@@ -478,7 +540,7 @@ if (.has_error(ivv)) {
 }
 
 # ---------------------------------------------------------------------------
-# 9. Case seasonality
+# 10. Case seasonality
 # ---------------------------------------------------------------------------
 
 .section("Case seasonality  (analyze_seasonal)")
@@ -501,7 +563,7 @@ if (.has_error(se)) {
 }
 
 # ---------------------------------------------------------------------------
-# 10. Figures written (paths only)
+# 11. Figures written (paths only)
 # ---------------------------------------------------------------------------
 
 .section("Figures written (paths only, not embedded)")
@@ -509,6 +571,7 @@ if (.has_error(se)) {
 fig_fields <- c(
   "fig_vector_seasonal",
   "fig_vector_climate",
+  "fig_vector_burden",
   "fig_resistance",
   "fig_bionomics",
   "fig_intervention_summary",

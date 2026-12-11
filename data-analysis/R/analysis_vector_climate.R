@@ -13,9 +13,10 @@
 #             The estimand is r within a cell; cells are the replicates.
 #   pooled    legacy spatial-mean mode. Labelled, never pooled into a single n.
 #
-# p-values use the Bartlett effective sample size, because monthly abundance
-# and monthly rainfall are both serially correlated and the naive n overstates
-# the information by a factor of two or more.
+# Two independent bounds decide estimability: the number of sampling periods
+# the survey used anywhere, and the number of cells where both streams exist.
+# The first cannot be relieved by more climate data, so the two are reported
+# separately rather than merged into one shortfall.
 
 # ---------------------------------------------------------------------------
 # Internal helpers: estimation
@@ -181,7 +182,7 @@
   }) |> purrr::list_rbind()
 }
 
-#' Mean +/- SD vector abundance within deciles of one climate variable
+#' Mean and SD of vector abundance within deciles of one climate variable
 #' @noRd
 .climate_envelope <- function(merged, clim_var, n_bins = 10L) {
   x <- merged[[clim_var]]
@@ -379,11 +380,10 @@ analyze_vector_climate <- function(vectors,
   }
   
   # --- Which cells and periods each side covers ---------------------------
-  # Two independent bounds decide estimability. A per-cell series cannot be
-  # longer than the number of periods the vector survey used anywhere, whatever
-  # the climate coverage is; and it cannot outlast the climate series on that
-  # cell. Naming both stops a coverage statement from implying that fixing
-  # coverage would make the estimate possible.
+  # A per-cell series cannot be longer than the number of periods the survey
+  # used anywhere, whatever the climate coverage is, and it cannot outlast the
+  # climate series on that cell. Naming both stops a coverage statement from
+  # implying that fixing coverage would make the estimate possible.
   n_vector_cells   <- if (per_site)
     dplyr::n_distinct(vec_agg$grid_location_id) else NA_integer_
   n_climate_cells  <- if (per_site)
@@ -412,7 +412,7 @@ analyze_vector_climate <- function(vectors,
         "site-month(s). ")
       else "",
       "Reaching the threshold would require extending the sampling series, ",
-      "not the climate surface: ", n_vector_periods, " paired observation(s) ",
+      "not the climate surface: ", n_vector_periods, " sampling period(s) ",
       "cannot separate climate from season at any aggregation."
     )
   } else if (coverage_bound) {
@@ -425,10 +425,9 @@ analyze_vector_climate <- function(vectors,
     )
   } else {
     paste0(
-      "Pooled mode: ", n_pairs, " period(s) of a spatial mean over ",
-      dplyr::n_distinct(n_climate_cells), " cell(s). Vector observations ",
-      "pooled across locations share no spatial support with a mean over the ",
-      "grid, so r describes the study area's shape, not a response."
+      "Pooled mode: ", n_pairs, " period(s) of a spatial mean over the grid. ",
+      "Vector observations pooled across locations share no spatial support ",
+      "with that mean, so r describes the study area's shape, not a response."
     )
   }
   
@@ -612,7 +611,7 @@ analyze_vector_climate <- function(vectors,
       ggplot2::geom_point(color = "#1E40AF", size = 2) +
       ggplot2::labs(x = var, y = "Vector abundance",
                     title = "Climate envelope",
-                    subtitle = "Deciles of the exposure, mean \u00b1 1 SD") +
+                    subtitle = "Deciles of the exposure, mean +/- 1 SD") +
       theme_cdm()
   } else {
     ggplot2::ggplot() + ggplot2::theme_void() +

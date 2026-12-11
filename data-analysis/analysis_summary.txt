@@ -2,7 +2,7 @@
 ========================================================================
 Analysis summary
 ========================================================================
-Generated:  2026-12-11 13:52:39 EAT
+Generated:  2026-12-11 14:26:13 EAT
 Host:       void-ThinkPad-T460
 R version:  R version 4.5.2 (2025-10-31)
 Project:    /home/void/Documents/codes/vbd-cdm/data-analysis
@@ -20,6 +20,7 @@ species_filter   : [2 values: funestus group, Anopheles gambiae]
 max_lag_months   :     6
 output_dir       : outputs/analysis
 test-size policy : min_n =    24, min_sites =     3, max_grid_distance_km =    10
+burden policy    : vector_burden_min_cells =     5
 
 ========================================================================
 Data availability
@@ -155,6 +156,7 @@ spatial units:         2
 cells with vectors:   64
 cells with climate:    5
 cells in both:         2
+sampling periods:     22
 date range:        2015-01-01 to 2015-10-01
 mean_vector:       97.67
 max_vector:          148
@@ -162,11 +164,13 @@ n_groups:              1
 min_n:                24
 min_sites:             3
 p-value basis:     Bartlett effective n
+temporal bound:    TRUE   (sampling periods below min_n)
+coverage bound:    TRUE   (cells carrying both streams below cells with vectors)
 
 estimable:         FALSE
 
   NO COEFFICIENT IS REPORTED FOR THIS STUDY.
-  The vector survey yields 22 distinct sampling period(s) over 128 observation(s), so no grid cell can accumulate more than 22 paired month(s) against a threshold of 24. Coverage compounds this: climate reaches 5 of the 64 cell(s) the sampled sites pair to, leaving 2 cell(s) carrying both and 3 paired site-month(s). Reaching the threshold would require extending the sampling series, not the climate surface: 22 paired observation(s) cannot separate climate from season at any aggregation.
+  The vector survey yields 22 distinct sampling period(s) over 128 observation(s), so no grid cell can accumulate more than 22 paired month(s) against a threshold of 24. Coverage compounds this: climate reaches 5 of the 64 cell(s) the sampled sites pair to, leaving 2 cell(s) carrying both and 3 paired site-month(s). Reaching the threshold would require extending the sampling series, not the climate surface: 22 sampling period(s) cannot separate climate from season at any aggregation.
 
 
 pooled correlations (support-labelled):
@@ -191,6 +195,44 @@ per-group correlations (pooled support):
          NA
 
 ========================================================================
+Vector-burden associations  (analyze_vector_burden)
+========================================================================
+coverage:
+                            measure cells
+     cells with vector observations    64
+         cells with modelled burden   825
+                    cells with both    62
+   cells with vectors but no burden     2
+
+panel rows:           75
+cells:                62
+years:             2015, 2016, 2017, 2018, 2019, 2020
+min_cells:             5
+reportable years:      3
+abundance basis:   mean count per collection, all anopheline species
+design:            cell-year; within-year cross-section primary
+
+sufficient:        TRUE
+
+within-year Spearman rho (primary estimator):
+   year cells     rho      p n_used reportable
+   2015    39  0.2663 0.1112     37       TRUE
+   2016     3      NA     NA      0      FALSE
+   2017    11 -0.5667 0.1116      9       TRUE
+   2018     9      NA     NA      2      FALSE
+   2019     9  0.8000 0.1041      5       TRUE
+   2020     4      NA     NA      1      FALSE
+
+  sign disagreement across years: rho = 0.266, -0.567, 0.800
+  No single effect is estimable; quote the per-year values.
+
+pooled cell-year rho (descriptive; cells repeat across years):
+   quantity   value
+        rho 0.08882
+          p   0.523
+          n      54
+
+========================================================================
 Insecticide resistance  (analyze_resistance)
 ========================================================================
 n_observations:   186
@@ -211,8 +253,8 @@ temporal trend:
    year  n mean_mort
    2015 63      65.8
 
-note: a single year carries non-missing mortality (2015); no trend is estimable, and the figure
-      panel reports 'No temporal trend' rather than a line.
+note: only 2015 carries non-missing mortality (63 assay(s)); no trend is estimable and the
+      figure panel reports 'No temporal trend' rather than a line.
 
 ========================================================================
 Vector bionomics  (analyze_bionomics)
@@ -289,6 +331,7 @@ Figures written (paths only, not embedded)
 ========================================================================
 fig_vector_seasonal:         /home/void/Documents/codes/vbd-cdm/data-analysis/outputs/analysis/figures/Case Study_vector_seasonal.png
 fig_vector_climate:          (none)
+fig_vector_burden:           /home/void/Documents/codes/vbd-cdm/data-analysis/outputs/analysis/figures/Case Study_vector_burden.png
 fig_resistance:              /home/void/Documents/codes/vbd-cdm/data-analysis/outputs/analysis/figures/Case Study_resistance.png
 fig_bionomics:               /home/void/Documents/codes/vbd-cdm/data-analysis/outputs/analysis/figures/Case Study_bionomics.png
 fig_intervention_summary:    (none)
