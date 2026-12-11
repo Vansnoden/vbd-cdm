@@ -1,0 +1,4 @@
+Country,Site name,Latitude,Longitude,Species,Insecticide tested,Insecticide class,Test protocol,Exposure period (min),Concentration (%),No. mosquitoes tested,No. mosquitoes dead,Percent mortality,Start year,Start month
+Kenya,Kisumu,-0.0917,34.768,Anopheles gambiae,Deltamethrin,Pyrethroid,WHO tube,60,0.05,100,97,97.0,2019,6
+Kenya,Siaya,0.0611,34.287,Anopheles funestus,Deltamethrin,Pyrethroid,WHO tube,60,0.05,100,91,91.0,2019,7
+Kenya,Bondo,-0.1,34.2,Anopheles arabiensis,Bendiocarb,Carbamate,WHO tube,60,0.1,50,44,88.0,2020,2

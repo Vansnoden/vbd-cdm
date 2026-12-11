@@ -1,61 +1,43 @@
 # config.yml
 #
-# Analysis configuration for the VBD CDM.
-#
 # Two top-level blocks:
 #   vbd-cdm-analysis : what to analyse
 #   database         : where the CDM lives
-#
-# The `vbd-cdm-analysis:` block is read via read_cfg() / read_cfg_opt()
-# in R/config.R. The `database:` block is read as a whole by
-# read_db_block() and resolved by resolve_database(). Do not nest
-# `database:` inside `vbd-cdm-analysis:`.
 
 vbd-cdm-analysis:
   study_name: "Case Study"
 
-  # countries: ["ALL"]            # every country in dim_location
-  # countries: ["Kenya"]          # ISO alpha-2, or full country name
-  # countries: ["KE", "TZ", "UG"] # multiple
+  # ISO 3166-1 alpha-2, upper-cased before matching. ["ALL"] means no filter.
   countries: ["KE"]
 
-  # locations: ["ALL"]                  # every location inside the country filter
-  # locations: ["Siaya County"]         # exact or substring match on dim_location.name
-  # locations: ["Siaya", "Mombasa"]     # multiple; OR-ed together
-  locations: ["Siaya", "Busia", "Bungoma", "Kakamega", "Kisumu", "Nandi", "Vihiga"]
-  # study_area:
-  #  admin_level: "admin2"
-  #  names: ["Siaya", "Busia", "Bungoma", "Kakamega", "Kisumu", "Nandi", "Vihiga"]
+  # The study area is a set of boundary units at one tier, expanded downward.
+  # admin_level names a TIER: admin0, admin1, admin2 or admin3. A location
+  # class (boundary, grid, site, occurrence) is rejected.
+  study_area:
+    admin_level: "admin1"
+    names: ["Siaya", "Busia", "Bungoma", "Kakamega", "Kisumu", "Nandi", "Vihiga"]
+
+  # Optional alternative to study_area.names: a bare name list with no tier
+  # filter. Do not set both.
+  # locations: ["Siaya", "Kisumu"]
 
   start_year: 2015
   end_year:   2025
 
-  # diseases: ["ALL"]                     # no disease filter
-  # diseases: ["MAL"]                     # one code
-  # diseases: ["MAL", "DENGUE"]           # multiple; OR-ed
-  diseases: ["MAL"]
+  diseases: ["ALL"]
 
-  include_estimated_cases: true
+  # false keeps observed case rows only. The burden expansion is currently
+  # blocked by its own volume guard, so fact_disease_case is empty and this
+  # flag changes nothing until that is resolved.
+  include_estimated_cases: false
 
-  env_variables: ["2t", "tp"]
+  env_variables: ["t2m", "tp"]
 
-  # species_filter: ["All"]                                  # every species
-  # species_filter: ["Anopheles gambiae", "Anopheles funestus"]
-  species_filter: ["Anopheles gambiae", "Anopheles funestus"]
+  species_filter: ["funestus group", "Anopheles gambiae"]
 
   max_lag_months: 6
   output_dir: "outputs/analysis"
 
-
 database:
-  # Uncomment to use PostgreSQL. If both blocks are present, postgres wins.
-  # postgres:
-  #   host:     "db-host"
-  #   port:     "5432"
-  #   username: "your-username"
-  #   password: "your-password"
-  #   dbname:   "vbd_cdm"
-
   sqlite:
     db_path: "../data-integration/vbd_cdm.db"
-

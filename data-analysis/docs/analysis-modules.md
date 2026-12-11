@@ -4,6 +4,11 @@ Each module lives in `R/analysis_*.R`. They are pure functions: input
 tibbles, output lists. The corresponding plot function lives in the same
 file.
 
+Every module states, in its result, whether a coefficient is *estimable*
+before it reports one. A module that returns `insufficient = TRUE` has
+refused to estimate and says why; a plot function receiving that result
+writes no figure and warns. Treat the refusal as a result, not as an error.
+
 ---
 
 ## `analysis_vector_seasonal`
@@ -34,6 +39,13 @@ species, year-over-year). When only one year of data is present, the
 fourth panel is an empty placeholder titled *"Year-over-year (single year
 of data)"*.
 
+**Caveat carried into the paper.** `n_observations` is the row count of the
+analysis frame, which is an aggregate of the fact table. `density_per_trap`
+is empty in every build to date, so the detected column is always `count`,
+and a collection with a null `count` is dropped by the aggregation rather
+than treated as zero. Report the dropped count; in the case study 42 of 128
+collections carry no abundance value.
+
 ---
 
 ## `analysis_vector_climate`
@@ -42,78 +54,173 @@ of data)"*.
 ```r
 analyze_vector_climate(
   vectors,
-  environment,
+  environment_cells = NULL,
+  site_grid         = NULL,
+  environment       = NULL,
   vector_col        = NULL,
   climate_variables = NULL,
   group_cols        = NULL,
   aggregation       = c("monthly", "weekly", "daily"),
   max_lag           = 3L,
-  min_n             = 5L,
+  min_n             = 24L,
+  min_sites         = 3L,
   fdr_correct       = TRUE
 )
 ```
 **Target:** `vector_climate`
 **Figure:** `plot_vector_climate(result, study_name, out_dir)`
 
-The most complex module. Computes:
+Two modes, chosen by which arguments are supplied.
+
+**Per-site mode** — pass `environment_cells` (long format, from
+`query_environment_cells()`) and `site_grid` (from `assign_site_grid()`).
+Vectors are joined to their cells, so the estimand is a correlation *within*
+a grid cell and cells are the replicates. This is the mode the pipeline
+uses and the only mode that supports a per-cell coefficient.
+
+**Pooled mode** — pass `environment` (wide, from `query_environment()`).
+The climate series is a spatial mean, so the two series share no spatial
+support. Supported for backwards compatibility; every result is labelled
+`support = "pooled_spatial_mean"`.
+
+Passing neither is an error. Passing both is allowed and per-site wins.
 
 | Output | Description |
 |---|---|
-| `correlations` | Pearson r between vector abundance and each climate variable |
-| `lag_correlations` | r at lags 0...`max_lag`, with 95% CI |
+| `correlations` | r per climate variable, with Bartlett-adjusted p and 95% CI |
+| `lag_correlations` | r at lags 0...`max_lag` |
 | `optimal_lags` | the lag maximising r, per variable |
+| `site_correlations` | per-cell r, one row per cell-variable pair |
+| `site_summary` | per-variable median, quartiles and share-negative over cells |
 | `seasonal` | monthly means normalised to [0, 1], both series |
-| `envelope` | mean +/- SD vector abundance within deciles of each climate var |
-| `by_group_correlations` | per-species correlations (if `group_cols` set) |
-| `by_group_lags` | per-species optimal lags |
+| `envelope` | mean +/- SD abundance within deciles of each climate variable |
+| `by_group_correlations` | per-species correlations (pooled support) |
 | `merged_data` | the aggregated, joined panel |
-| `summary` | list: total observations, date range, mean/max vector, aggregation, etc. |
-| `aggregation`, `vector_col`, `climate_variables`, `group_cols` | the resolved arguments |
+| `support` | `"per_site"` or `"pooled_spatial_mean"` |
+| `insufficient` | logical; `TRUE` means no coefficient is reported |
+| `insufficient_reason` | a sentence naming the binding constraint |
+| `temporal_bound` | logical; sampling periods < `min_n` |
+| `coverage_bound` | logical; joined cells < cells with vectors |
+| `summary` | counts, date range, thresholds, both bounds |
 
 **Aggregation.** Vectors and environment are aggregated to a common period
-before joining. `"monthly"`, `"weekly"`, or `"daily"`. The aggregation is
-applied to the vector side using the *sum* when the column is `count`, and
-the *mean* otherwise. Precipitation variables (`tp`, `precipitation`,
-`rainfall_total`) are **summed** on the climate side; everything else is
+before joining. The vector side sums when the column is `count` and
+averages otherwise; precipitation variables (`tp`, `precipitation`,
+`rainfall_total`) are **summed** on the climate side and everything else is
 **averaged**.
 
-**Climate variable detection.** When `climate_variables = NULL`, the
-function auto-detects numeric columns in `environment`, excluding `date`,
-`year`, `month`, and `period`.
+**p-value basis.** Correlations use the Pearson r but a p-value computed
+from a **Bartlett effective sample size**, because monthly abundance and
+monthly rainfall are both serially correlated. `n_effective` is reported
+alongside `n`, and `p_naive` retains the uncorrected value for comparison.
+Reporting the naive p-value on serially correlated monthly data overstates
+the information by a factor of two or more.
 
-**FDR correction.** When `fdr_correct = TRUE` (default), a `p_adj` column
-is added to `correlations` and `lag_correlations` using the
-Benjamini-Hochberg method.
+**FDR correction.** Benjamini-Hochberg across all lag-variable pairs, with
+the number of tests recorded in `n_tests` on every row. When no test
+survives, `p_adj` clamps at 1 and the table shows it.
 
 **Optimal lag selection.** `optimal_lags` picks the lag with the highest
-`r`, *not* the lag with the smallest p-value. These can differ when
-sample sizes vary across lags (early lags drop the first `lag` rows, so
-later lags have fewer paired observations).
+`r`, *not* the lag with the smallest p-value. These differ when sample sizes
+vary across lags.
+
+### The two bounds
+
+Estimability is decided by two independent conditions, both measured and
+both returned:
+
+| Bound | Condition | Relieved by |
+|---|---|---|
+| `temporal_bound` | distinct sampling periods in the vector series < `min_n` | more sampling occasions |
+| `coverage_bound` | cells carrying both streams < cells carrying vectors | a wider climate footprint |
+
+The temporal bound is checked first and named first, because it is the one
+that cannot be fixed by acquiring more climate data: if the survey used 22
+occasions, no cell can accumulate 23 paired months however complete the
+environment surface becomes. A reason string that named only coverage
+would imply the opposite.
+
+When `insufficient = TRUE`, `correlations` and `lag_correlations` carry
+`NA` rather than a number, `optimal_lags` is empty, and the plotting
+function writes no figure. The `summary` fields still populate, so a
+consumer can read the support actually achieved.
+
+### Worked refusal
+
+The case study returns `insufficient = TRUE` with 22 sampling periods
+against `min_n = 24`, one cell short. The other bound compounds it: 5 of
+the 64 vector cells carry climate, giving 2 joined cells and 3 paired
+site-months. Both are reported; neither is relieved by lowering the
+threshold, because 22 paired observations cannot separate a climate
+response from seasonal structure.
 
 **Figure:** a correlation summary bar chart, plus one four-panel figure
 per climate variable:
 
-1. Scatter with loess fit and `r` / `p` annotation.
+1. Scatter with loess fit and `r` / `p` / `n_eff` annotation.
 2. Lag correlation curve with 95% CI ribbon.
-3. Climate envelope (deciles of the climate variable vs. mean vector
-   abundance, +/- 1 SD).
-4. Seasonal overlay - both series normalised to [0, 1].
+3. Climate envelope (deciles of the exposure vs. mean abundance, +/- 1 SD).
+4. Seasonal overlay — both series normalised to [0, 1].
 
-If `group_cols` is set, a per-group heatmap of correlations is written as
-`<study_name>_vector_climate_by_group.png`.
+A per-cell distribution histogram is written to
+`<study_name>_vector_climate_sites.png` when at least one cell reaches
+`min_n`. Pooled figures are suppressed entirely when `insufficient = TRUE`,
+and the chunk emits the reason instead, so an empty section cannot be read
+as a null result.
 
-**Caveat.** When the environment result has been aggregated across many
-grid cells — which happens whenever `query_environment()` is called with
-more than one `location_id`, including the case where
-`cfg$locations = ["ALL"]` — the result is a *continental mean*. It is a
-placeholder series, not a physically meaningful per-site climate trace.
+---
 
-Per-site climate is possible via `R/spatial_join.R::attach_grid_cells()`,
-which maps each vector site to its nearest environment grid cell by
-centroid proximity. But the function expects its input to carry a
-`location_id` column, and `query_vectors()` does not return one. This is
-a known composition gap. See
-[Data access → What the queries don't do](data-access.md#what-the-queries-dont-do).
+## `analysis_vector_burden`
+
+**Functions:** `analyze_vector_burden(vectors, site_grid, burden,
+vector_col = NULL, min_cells = 5L)`, `build_vector_burden_panel(...)`
+**Target:** `vector_burden`
+**Figure:** `plot_vector_burden(result, study_name, out_dir)`
+
+Vector abundance against modelled burden, at cell-year grain. This is the
+one joint analysis the inventory supports in the case study, because the
+vector stream intersects burden on 62 of its 64 cells while intersecting
+climate on only 2.
+
+Burden is annual and collections are occasional, so the shared unit is the
+**cell-year**. Abundance enters as the **mean count per collection** within
+a cell-year, not the sum, so a cell with twelve trap nights is not ranked
+above one with two for effort alone.
+
+| Output | Description |
+|---|---|
+| `panel` | one row per cell-year, with abundance, counts and `cases_mean` |
+| `coverage` | cells with vectors, with burden, with both, with vectors only |
+| `by_year` | within-year Spearman rho, cells available, cells used |
+| `pooled` | rho over all usable cell-years, labelled descriptive |
+| `sufficient` | logical; `TRUE` if any year reached `min_cells` |
+| `reason` | why no year reached it, with the largest year's count |
+| `summary` | panel rows, cells, years, reportable years, thresholds |
+
+**Primary estimator.** Within-year rank correlation across cells, because
+each cell contributes exactly once per year and the estimate therefore
+carries no repeated-measures inflation. `pooled` counts a cell sampled in
+four years four times; it is reported beside the by-year table and labelled
+`descriptive only` everywhere it appears.
+
+**Interpretation guard.** Sign disagreement across years is the finding,
+not a footnote. When the reportable years disagree, no single effect is
+estimable and the per-year values are the result. Averaging them into the
+pooled figure conceals the disagreement rather than summarising it, and the
+module's `summary` says so explicitly.
+
+**Known confounding, reported rather than corrected.** The years that fail
+the cell threshold are usually the years with the highest proportion of
+missing abundance values, so a per-year comparison of rho conflates
+temporal variation with selection on data availability. The module reports
+`cells` and `n_used` per year, which makes the gap visible; it does not
+adjust for it.
+
+**Figure:** two panels. Left, cell-year scatter by year on a pseudo-log
+scale so that cell-years with zero modelled cases stay visible — a plain
+log scale would drop them and imply no cell went without transmission.
+Right, within-year rho as bars annotated with the cells available in that
+year, with years below threshold drawn as gaps rather than as zero.
 
 ---
 
@@ -141,10 +248,20 @@ WHO-threshold classification of insecticide resistance tests.
 | Suspected Resistance | 90-97.99% |
 | Resistant | < 90% |
 
-The thresholds are applied by `fix_resistance_status.py` and by
+The thresholds are applied by `scripts/fix_resistance_status.py` and by
 `DataConsolidator._compute_resistance_status()` on the Python side, not
-computed here. This module only summarises what's already in
+computed here. This module only summarises what is already in
 `fact_insecticide_resistance.resistance_status`.
+
+**Denominators you must report.** `status_by_class` sums to the number of
+records carrying a *status*, which can be far below `n_observations`. In the
+case study that is 63 of 186 study-area assays. Every share in this module
+is over the classified subset, so quoting one without the denominator
+overstates coverage.
+
+**Single-year data.** When `temporal` has one row, no trend is estimable.
+The figure panel reports that absence rather than drawing a line through a
+single year, and `plot_resistance` guards on `nrow(result$temporal) > 1`.
 
 **Figure:** three-panel (status stack, mortality by insecticide with error
 bars, temporal trend). The dashed reference lines are the 98% (green) and
@@ -172,6 +289,12 @@ column whose values are all `NA` or `""`, produces an empty tibble - not
 an error. The function returns `list(error = "...")` only when the input
 is `NULL` or empty.
 
+**Denominators differ by trait.** Each distribution is over the records that
+*state* that trait, so the four `n` columns need not agree with each other
+or with `n_observations`. In the case study, feeding, biting location and
+resting each cover all 82 records whereas larval habitat covers 12. A share
+quoted without its own denominator overstates coverage.
+
 **Figure:** four-panel bar chart. Panels with no data render as a blank
 titled panel rather than aborting the figure.
 
@@ -195,6 +318,11 @@ no adjustment for seasonality beyond the symmetry of the before/after
 windows. It answers "did the outcome change around intervention dates",
 not "did the intervention cause the change".
 
+`fact_intervention` is schema-reserved and carries no rows in the default
+configuration, so both functions return `list(error = "No intervention data
+available.")` and both figures are absent. That is the expected outcome, not
+a failure.
+
 ---
 
 ## `analysis_seasonal`
@@ -217,6 +345,14 @@ two case rows are present.
 total, then builds a `ts()` with `frequency = 12`. It requires at least
 24 monthly observations to attempt a decomposition; otherwise the
 `decomposition` element is `NULL`.
+
+**Why this is empty by default.** `fact_disease_case` holds no rows in the
+evaluated configuration, because populating it requires expanding the burden
+surface to daily rows at admin3 grain, which the expansion guard declines.
+So this module returns its error and no figure is written. If it is ever
+populated by expansion rather than by observation, the series is a
+kernel, not an observation: its seasonal amplitude reproduces the kernel's
+own factors and carries no epidemiological content.
 
 **Figure:** two-panel (climatological monthly bar with SD error bars,
 year-over-year line). When fewer than two years of data are present, the
@@ -300,3 +436,8 @@ it - for example, by having an analysis read a CSV it "just needs" -
 `targets` will cache a result that depends on something it cannot see,
 and the cache will go stale without warning. Every I/O operation belongs
 in `R/db_queries.R` (reads) or in the `plot_*` functions (writes).
+
+`assign_site_grid()` in `R/spatial_join.R` follows the same rule: it takes
+two tibbles of centroids and returns a tibble. The centroids come from
+`query_location_centroids()` in `db_queries.R`, so the join itself reads
+nothing.

@@ -29,6 +29,7 @@ the R analysis reads it. The R side never writes to `vbd_cdm.db`.
 data-analysis/
 |-- _targets.R              pipeline definition (see pipeline.md)
 |-- config.yml              study configuration (see configuration.md)
+|-- summarize_analysis.R    plain-text summary of the last run
 |-- DESCRIPTION             package metadata
 |-- renv.lock               pinned dependencies
 |-- R/
@@ -37,15 +38,16 @@ data-analysis/
 |   |-- db.R                cdm_connect(), cdm_query(), cdm_backend()
 |   |-- db_queries.R        all SQL - pure data access, no analysis
 |   |-- qa.R                summarize_available_data()
+|   |-- spatial_join.R      assign_site_grid(), summarise_site_grid()
 |   |-- analysis_vector_seasonal.R    vector seasonality (primary)
 |   |-- analysis_vector_climate.R     vector-climate associations (primary)
+|   |-- analysis_vector_burden.R      vector-burden associations (primary)
 |   |-- analysis_resistance.R         insecticide resistance (primary)
 |   |-- analysis_bionomics.R          vector bionomics (primary)
 |   |-- analysis_seasonal.R           case seasonality (contextual)
 |   |-- analysis_glm.R                negative-binomial GLM (scaffold)
 |   |-- analysis_dlnm.R               distributed-lag model (scaffold)
 |   |-- analysis_inla.R               spatial BYM2 (scaffold)
-|   |-- spatial_join.R                grid-cell assignment
 |   `-- plot_helpers.R                theme_cdm(), palette, save_plot()
 |-- inst/report/
 |   |-- analysis_report.qmd           narrative report
@@ -66,7 +68,7 @@ below it:
 flowchart TB
     L4["4. Reports<br/>inst/report/*.qmd"]
     L3["3. Plots<br/>plot_*(), plot_helpers.R"]
-    L2["2. Analysis<br/>analyze_*()"]
+    L2["2. Analysis<br/>analyze_*(), assign_site_grid()"]
     L1["1. Data access<br/>db.R, db_queries.R"]
 
     L4 --> L3
@@ -98,37 +100,27 @@ Dependencies point strictly downward. A Layer 2 module that calls into
 Layer 3 would break the cache; a Layer 3 module that queries the database
 directly would break testability.
 
-## The exception: `spatial_join.R`
+### `spatial_join.R` is a Layer 2 module
 
-`R/spatial_join.R::attach_grid_cells()` violates the layering rule. It
-calls `cdm_query()` to fetch location centroids, then joins them to a
-vector-observations tibble by nearest-neighbour. Strictly, that makes it
-a Layer 1 function that returns a Layer 2-shaped object.
+An earlier version of this document recorded `spatial_join.R` as a
+violation of the layering rule, because it called `cdm_query()` and fetched
+its own centroids. That refactor is complete and no exception remains:
 
-If you want to bring it into compliance, the refactor is small:
+| Function | Layer | Signature |
+|---|---|---|
+| `query_location_centroids(cfg, location_ids)` | 1 | returns `location_id`, `location_class`, `centroid_lat`, `centroid_lon` |
+| `assign_site_grid(sites, grid_cells, max_distance_km)` | 2 | tibbles in, tibble out |
+| `summarise_site_grid(site_grid)` | 2 | one-row tibble for the QA report |
 
-1. Move the centroid query into `R/db_queries.R` as
-   `query_location_centroids(cfg)`. It should follow the same pattern as
-   every other query: take `cfg` and `location_ids`, call
-   `cdm_query_cfg()`, and return a tibble with `location_id`,
-   `centroid_lat`, `centroid_lon`.
+`assign_site_grid()` takes its candidate cells as an argument, so a
+sampling site can never be paired with a county centroid as long as the
+caller filters on `location_class == "grid"`. `_targets.R` does, and
+`site_grid_validated` aborts the pipeline when the pairing is empty,
+because a silent zero-pairing would make the climate analysis fall back to
+a spatial mean without saying so.
 
-2. Change `attach_grid_cells()` to take the centroids as an argument:
-
-   ```r
-   attach_grid_cells <- function(vectors, centroids) { ... }
-   ```
-
-3. Wire it in `_targets.R`:
-
-   ```r
-   tar_target(location_centroids, query_location_centroids(cfg)),
-   tar_target(vectors_with_grid,
-              attach_grid_cells(vectors_validated, location_centroids)),
-   ```
-
-Until that refactor happens, `attach_grid_cells` is the one documented
-exception to the purity rule. Do not add more.
+There is no documented purity exception anywhere in this project. If you
+find yourself needing one, move the I/O into `db_queries.R` instead.
 
 ## The `cfg` object
 
@@ -155,6 +147,21 @@ The distinction between `cfg` and the rest of the pipeline: `cfg` is
 *identity* (which study, which years, which database), not *data*. It
 never grows.
 
+### Thresholds live in targets, not in `cfg`
+
+Four numeric policy settings are deliberately **outside** `cfg`, in their
+own one-row lists:
+
+| Object | Fields | Consumed by |
+|---|---|---|
+| `vc_opts` | `min_n`, `min_sites`, `max_grid_distance_km` | `assign_site_grid`, `site_grid_validated`, `vector_climate` |
+| `vb_opts` | `min_cells` | `vector_burden` |
+
+They are separate so that changing `min_n` invalidates the two analysis
+targets and nothing else. Inside `cfg` the same change would invalidate
+every extraction query, which is correct but expensive. The rule: *identity*
+goes in `cfg`, *policy* goes in `vc_opts` / `vb_opts`.
+
 ## Purity
 
 The cache is the whole reason for the layering rules. `targets` decides
@@ -179,9 +186,8 @@ changed, `targets` won't notice and will silently return a stale result.
 
 This is why:
 
-- **All SQL lives in `R/db_queries.R`.** The extraction targets
-  (`tar_target(vectors, query_vectors(cfg, locations$location_id))`) are
-  the only place the database is touched. If the database changes, you
+- **All SQL lives in `R/db_queries.R`.** The extraction targets are the
+  only place the database is touched. If the database changes, you
   invalidate those targets manually (see *Database invalidation* below).
 
 - **Dialect detection lives in `R/db.R::cdm_backend()`.** Every fact
@@ -192,7 +198,8 @@ This is why:
   dialect logic.
 
 - **All analysis functions are pure.** No file reads, no DB, no time, no
-  randomness.
+  randomness. `assign_site_grid()` computes a haversine matrix and takes
+  both sides as arguments.
 
 - **Plot functions write files but produce no analysis.** Their outputs
   are file paths, which `targets` hashes like any other value.
@@ -220,13 +227,14 @@ Four properties matter here:
    as part of that target's dependency set. Because `cfg` is a single
    global, changing any key in `config.yml` invalidates every target
    that reads `cfg`. To get finer invalidation you would need to split
-   `cfg` into per-consumer globals, which this project does not do.
+   `cfg` into per-consumer globals, which this project does not do for
+   identity fields - only for the threshold objects described above.
 
 3. **Parallelism.** Independent branches (`vectors`, `environment`,
-   `resistance`, `bionomics`, `cases`) can run concurrently if the DAG
-   allows it. In practice the six SQL extraction targets are
-   independent and run in parallel; everything downstream is
-   sequential because it depends on the extraction results.
+   `resistance`, `bionomics`, `cases`, `burden`) can run concurrently if
+   the DAG allows it. In practice the extraction targets run in
+   parallel; everything downstream is sequential because it depends on
+   the extraction results.
 
 4. **Reproducibility.** `targets::tar_manifest()` shows exactly what ran.
    `targets::tar_meta()` shows when, how long, and with what warnings.
@@ -234,6 +242,32 @@ Four properties matter here:
 The cost of the four properties is the purity requirement above. A
 `targets` pipeline is not a script; it's a DAG of pure functions. The
 purity rules in this project exist to keep the DAG correct.
+
+## The target graph
+
+Forty-seven targets in the current definition. Grouped by function:
+
+| Group | Targets |
+|---|---|
+| Scope | `locations`, `grid_locations` |
+| Spatial pairing | `location_centroids`, `site_grid`, `site_grid_validated`, `site_grid_summary` |
+| Extraction | `vectors`, `environment_cells`, `environment`, `resistance`, `bionomics`, `cases`, `burden`, `interventions` |
+| Guards | `vectors_validated`, `environment_validated`, `cases_available`, `cases_validated` |
+| QA | `qa` |
+| Analysis | `vector_seasonal`, `vector_climate`, `vector_burden`, `resistance_summary`, `bionomics_summary`, `intervention_summary`, `intervention_burden`, `intervention_vector`, `seasonal` |
+| Figures | `fig_vector_seasonal`, `fig_vector_climate`, `fig_vector_burden`, `fig_resistance`, `fig_bionomics`, `fig_intervention_*`, `fig_seasonal` |
+| Bundle | `analysis_results`, `cfg_sanitized`, `qa_sanitized`, `results_sanitized` |
+| Serialisation | `qa_rds`, `results_rds` |
+| Reports | `qa_report`, `qa_report_published`, `analysis_report`, `analysis_report_published` |
+
+Two of the extraction targets deserve a note on scope. `environment_cells`
+asks for climate only on the cells that host a sampling site, which is 212
+ids rather than 849 and 40,180 rows rather than several million.
+`environment` asks for the spatial mean over every grid cell in scope and is
+used for the QA table and a labelled descriptive, not for inference.
+`burden` passes locations **and** grid locations, because
+`fact_disease_burden` is stored on grid cells only and a locations-only
+query returns zero rows.
 
 ## `tar_option_set()` defaults
 
@@ -257,8 +291,7 @@ tar_option_set(
 - **`packages`** - attached inside every target's process. Add any
   package a target calls. If you forget one, the target errors with a
   `could not find function` error that only appears when the target
-  actually runs. `config` is not in this list because the pipeline does
-  not use it — see [Configuration](configuration.md).
+  actually runs.
 - **`format = "qs"`** - the on-disk cache format. Fast, compressed,
   schema-stable. Do not change this without invalidating the cache;
   `targets` will error on an unreadable cache.
@@ -275,14 +308,17 @@ of vector observations is ingested, the environment grid is re-cut, the
 resistance dataset is corrected - `targets` will happily reuse the
 cached extraction results and produce stale figures.
 
-Two ways to handle this:
-
-**Manual (recommended for now).** After re-running the ETL, invalidate
-the extraction targets explicitly:
+**Manual (the current practice).** After re-running the ETL, invalidate
+the extraction targets. The list must include the scope and pairing
+targets, not only the fact queries, because a re-cut grid changes which
+cells a site pairs to:
 
 ```r
 targets::tar_invalidate(c(
-  locations, vectors, environment, resistance, bionomics, cases, burden
+  locations, grid_locations, location_centroids,
+  site_grid, site_grid_validated, site_grid_summary,
+  vectors, environment_cells, environment, resistance, bionomics,
+  cases, burden, interventions
 ))
 targets::tar_make()
 ```
@@ -343,16 +379,20 @@ persisted in the cache.
 Follow the existing layout:
 
 1. New analysis function in `R/analysis_<name>.R`. Pure. Returns a list
-   or tibble.
+   or tibble. If the analysis can refuse to estimate, return
+   `insufficient` and a reason alongside the coefficients.
 2. New plot function, either in the same file or in `plot_helpers.R` if
-   it is genuinely shared. Writes PNGs, returns file paths.
+   it is genuinely shared. Writes PNGs, returns file paths. Guard it on
+   whatever makes the figure meaningless, rather than drawing an empty
+   panel.
 3. New extraction function in `R/db_queries.R` if the analysis needs a
    table that no existing query returns.
 4. New targets in `_targets.R` for extraction (if needed), analysis, and
-   plotting.
+   plotting. Put any numeric policy in its own `*_opts` list.
 5. Add the analysis result and figure path to the `analysis_results`
    bundle so the report can access them.
-6. Add a section to `inst/report/analysis_report.qmd`.
+6. Add a section to `inst/report/analysis_report.qmd`, and make the chunk
+   emit the refusal reason when there is no figure.
 7. Run `targets::tar_make()`. Only the new targets run.
 
 See [Pipeline → extending](pipeline.md#extending) for the concrete
@@ -375,8 +415,8 @@ walkthrough.
   `testthat` and `mockery` in `Suggests`, but the project has no
   `tests/` directory. The QA report serves as a smoke test: if the
   pipeline renders end-to-end, the extraction and analysis paths are
-  working. This is a known gap; adding unit tests for the pure
-  Layer 2 functions would be straightforward.
+  working. This is a known gap; the pure Layer 2 functions are the
+  obvious first targets.
 - **No CI configuration.** The pipeline is run interactively. CI would
   need to (a) provision the CDM, (b) cache `renv/` and `_targets/`,
   (c) run `tar_make()` and assert on the rendered reports. None of this

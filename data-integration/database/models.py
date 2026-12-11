@@ -1,43 +1,103 @@
 # -*- coding: utf-8 -*-
 
 import datetime
-import uuid
-from sqlalchemy import Column, Integer, String, Float, Date, DateTime, Boolean, ForeignKey, UniqueConstraint, Index, Text
+from sqlalchemy import (
+    Boolean, Column, Date, DateTime, Float, ForeignKey, Index, Integer,
+    String, Text, UniqueConstraint, text,
+)
 from sqlalchemy.orm import relationship
 from database.session import Base
 
-
-# ========================= DIMENSIONS =========================
 
 class DimVocabulary(Base):
     """Registry of external vocabularies used for standardization."""
     __tablename__ = "dim_vocabulary"
 
-    vocabulary_id   = Column(String(100), primary_key=True)   # 'GADM', 'IDOMAL', 'MIRO', 'NCBI'
+    vocabulary_id = Column(String(100), primary_key=True)  
     vocabulary_name = Column(String(1000), nullable=False)
-    source_url      = Column(String(1000))
-    version         = Column(String(100))
-    description     = Column(String(1000))
-    loaded_at       = Column(DateTime, default=datetime.datetime.utcnow)
+    source_url = Column(String(1000))
+    version = Column(String(100))                     
+    description = Column(String(1000))
+    loaded_at = Column(DateTime, default=datetime.datetime.utcnow)
+    pack_id = Column(String(100))                      
+    checksum = Column(String(64))                       
+    released_with = Column(String(20))                       
+    extra = Column(Text)
 
 
 class DimConcept(Base):
     """Standard concepts extracted from an external vocabulary."""
     __tablename__ = "dim_concept"
 
-    concept_id    = Column(Integer, primary_key=True, autoincrement=True)
+    concept_id = Column(Integer, primary_key=True, autoincrement=True)
     vocabulary_id = Column(String(100), ForeignKey("dim_vocabulary.vocabulary_id"), nullable=False)
-    concept_code  = Column(String(100), nullable=False)       # e.g. 'GID_2_KEN.3_1', 'IDOMAL:0000657'
-    concept_name  = Column(String(300), nullable=False)       # preferred label
-    concept_class = Column(String(100))                         # 'admin2', 'species', 'disease', 'insecticide'
-    domain        = Column(String(100))                         # 'location', 'vector', 'disease', 'intervention'
-    parent_code   = Column(String(100))                        # hierarchy
-    extra         = Column(Text)                               # JSON blob for synonyms, coordinates
+    concept_code = Column(String(100), nullable=False)        
+    concept_name = Column(String(300), nullable=False)        
+    concept_class = Column(String(100))                        
+    domain = Column(String(100))                        
+    parent_code = Column(String(100))                        
+    extra = Column(Text)
+    concept_norm = Column(String(300))
 
     __table_args__ = (
         UniqueConstraint("vocabulary_id", "concept_code", name="uq_concept_vocab_code"),
         Index("idx_concept_vocab_class", "vocabulary_id", "concept_class"),
         Index("idx_concept_domain", "domain"),
+        Index("idx_concept_norm", "concept_norm"),
+    )
+
+
+class ResolutionLog(Base):
+    """Append-only ledger of every resolution decision, per run."""
+    __tablename__ = "fact_resolution_log"
+
+    log_id = Column(Integer, primary_key=True, autoincrement=True)
+    source_table = Column(String(100), nullable=False)
+    source_column = Column(String(100), nullable=False)
+    source_value = Column(String(300), nullable=False)
+    vocabulary_id = Column(String(100))    
+    vocabulary_version = Column(String(100))
+    concept_code = Column(String(100))
+    match_method = Column(String(30))     
+    match_score = Column(Float)
+    decision = Column(String(20), nullable=False)
+    candidates = Column(Text)           
+    resolver_version = Column(String(50))
+    run_id = Column(String(50), nullable=False)
+    resolved_at = Column(DateTime, nullable=False, default=datetime.datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "source_table", "source_column", "source_value", "run_id",
+            name="uq_resolution_log_source",
+        ),
+        Index("idx_resolution_log_decision", "decision"),
+        Index("idx_resolution_log_run", "run_id"),
+    )
+
+
+class RunManifest(Base):
+    """One row per pipeline invocation: what produced this database."""
+
+    __tablename__ = "run_manifest"
+
+    run_id = Column(String(50), primary_key=True)
+    started_at = Column(DateTime, nullable=False, default=datetime.datetime.utcnow)
+    finished_at = Column(DateTime)
+    tool_version = Column(String(20))
+    git_sha = Column(String(64))
+    registry_digest = Column(String(64))
+    registry_digest_with_kind = Column(String(64))
+    countries = Column(Text) 
+    config_path = Column(String(1000))
+    config_sha256 = Column(String(64))
+    parameters = Column(Text)      
+    package_versions = Column(Text)
+    row_counts = Column(Text)
+    notes  = Column(Text)
+
+    __table_args__ = (
+        Index("idx_run_manifest_started", "started_at"),
     )
 
 
@@ -56,17 +116,20 @@ class DimTime(Base):
 
 
 class DimLocation(Base):
-    """Location hierarchy (country, region, district, site)"""
+    """Location hierarchy: administrative units, grid cells and sampling places."""
     __tablename__ = "dim_location"
 
-    location_id = Column(Integer,  primary_key=True, autoincrement=True)
+    location_id = Column(Integer, primary_key=True, autoincrement=True)
     name = Column(String(1000), nullable=False)
     location_code = Column(String, unique=True)
     centroid_lat = Column(Float)
     centroid_lon = Column(Float)
     country_code = Column(String(10))
     country_name = Column(String(100))
+    # The administrative tier this row resolved to: admin0..admin3, else NULL.
     admin_level = Column(String(100))
+    # What the row is: boundary, grid, site or occurrence. Never a tier.
+    location_class = Column(String(20), default="site")
     standard_code = Column(String(100))
     concept_id    = Column(Integer, ForeignKey("dim_concept.concept_id"))
     parent_location_id = Column(
@@ -77,6 +140,7 @@ class DimLocation(Base):
     __table_args__ = (
         Index("idx_dim_location_parent", "parent_location_id"),
         Index("idx_dim_location_admin", "admin_level"),
+        Index("idx_dim_location_class", "location_class"),
         Index("idx_dim_location_origin", "origin"),
     )
 
@@ -178,29 +242,37 @@ class DimSource(Base):
     concept_id    = Column(Integer, ForeignKey("dim_concept.concept_id"))
 
 
-# ========================= FACT TABLES =========================
-
-
 class FactConceptMap(Base):
-    """Records how raw CDM values map to standard concepts."""
+    """The **current** decision for one raw value, keyed on the source triple."""
     __tablename__ = "fact_concept_map"
 
-    map_id         = Column(Integer, primary_key=True, autoincrement=True)
-    source_table   = Column(String(100), nullable=False)       # 'dim_location', 'dim_vector', ...
-    source_column  = Column(String(100), nullable=False)       # 'name', 'species_name', ...
-    source_value   = Column(String(300), nullable=False)      # raw value from ingestion
-    vocabulary_id  = Column(String(100), ForeignKey("dim_vocabulary.vocabulary_id"))
-    concept_code   = Column(String(100))                       # matched standard code
-    match_method   = Column(String(30))                        # 'exact', 'normalized', 'fuzzy', 'manual'
-    match_score    = Column(Float)                              # 0-1
-    is_approved    = Column(Boolean, default=False)             # human review flag
-    mapped_at      = Column(DateTime, default=datetime.datetime.utcnow)
+    map_id = Column(Integer, primary_key=True, autoincrement=True)
+    source_table = Column(String(100), nullable=False)
+    source_column = Column(String(100), nullable=False)
+    source_value = Column(String(300), nullable=False)
+    vocabulary_id = Column(String(100), ForeignKey("dim_vocabulary.vocabulary_id"))
+    concept_code = Column(String(100))
+    match_method = Column(String(30))
+    match_score = Column(Float)
+    decision = Column(String(20))
+    vocabulary_version = Column(String(100))
+    resolver_version = Column(String(50))
+    last_run_id = Column(String(50))
+    is_approved = Column(Boolean, nullable=True)
+    reviewed_by = Column(String(100))
+    reviewed_at = Column(DateTime)
+    mapped_at = Column(DateTime, default=datetime.datetime.utcnow)
 
     __table_args__ = (
-        UniqueConstraint("source_table", "source_column", "source_value",
-                         name="uq_concept_map_source"),
+        UniqueConstraint(
+            "source_table", 
+            "source_column", 
+            "source_value", 
+            name="uq_concept_map_source"
+        ),
         Index("idx_concept_map_source", "source_table", "source_column"),
         Index("idx_concept_map_approved", "is_approved"),
+        Index("idx_concept_map_decision", "decision"),
     )
 
 
@@ -212,7 +284,6 @@ class FactVectorObservation(Base):
     date_id = Column(String(10), ForeignKey("dim_time.date_id"), nullable=False)
     vector_code = Column(String(100), ForeignKey("dim_vector.vector_code"), nullable=False)
     source_code = Column(String(100), ForeignKey("dim_source.source_code"), nullable=False)
-
     life_stage = Column(String(100))
     sex = Column(String(10))
     collection_method = Column(String(100))
@@ -221,8 +292,6 @@ class FactVectorObservation(Base):
     tested_for_pathogen = Column(String(100))
     infection_status = Column(String(100))
     infection_rate = Column(Float)
-
-    # Relationships
     location = relationship("DimLocation")
     time = relationship("DimTime", foreign_keys=[date_id])
     vector = relationship("DimVector")
@@ -249,21 +318,20 @@ class FactDiseaseCase(Base):
     date_id_onset = Column(String(10), ForeignKey("dim_time.date_id"), nullable=False)
     date_id_reported = Column(String(10), ForeignKey("dim_time.date_id"), nullable=False)
     disease_code = Column(String(100), ForeignKey("dim_disease.disease_code"), nullable=False)
-    identification_method_code = Column(String(100), ForeignKey("dim_identification_method.method_code"), nullable=False)
+    identification_method_code = Column(
+        String(100), ForeignKey("dim_identification_method.method_code"), nullable=False
+    )
     source_code = Column(String(100), ForeignKey("dim_source.source_code"), nullable=False)
-
     case_status = Column(String(100))
     host_type = Column(String(100))
     age_years = Column(Integer)
     age_group = Column(String(100))
     sex = Column(String(10))
     outcome = Column(String(100))
-    case_count = Column(Integer, 
-        nullable=False, 
+    case_count = Column(Integer,
+        nullable=False,
         default=1,
         server_default="1")
-
-    # Relationships
     location = relationship("DimLocation")
     onset_date = relationship("DimTime", foreign_keys=[date_id_onset])
     reported_date = relationship("DimTime", foreign_keys=[date_id_reported])
@@ -293,11 +361,17 @@ class FactInsecticideResistance(Base):
     location_id = Column(Integer, ForeignKey("dim_location.location_id"), nullable=False)
     date_id = Column(String(10), ForeignKey("dim_time.date_id"), nullable=False)
     vector_code = Column(String(100), ForeignKey("dim_vector.vector_code"), nullable=False)
-    insecticide_code = Column(String(100), ForeignKey("dim_insecticide.insecticide_code"), nullable=False)
-    test_type_code = Column(String(100), ForeignKey("dim_resistance_test_type.test_type_code"), nullable=False)
+    insecticide_code = Column(
+        String(100), ForeignKey("dim_insecticide.insecticide_code"), nullable=False
+    )
+    test_type_code = Column(
+        String(100), ForeignKey("dim_resistance_test_type.test_type_code"), nullable=False
+    )
     source_code = Column(String(100), ForeignKey("dim_source.source_code"), nullable=False)
-
     concentration = Column(Float)
+    # A concentration without its unit is not a measurement: 0.05 % and 0.05 ug
+    # are different assays, so the unit is part of the natural key.
+    concentration_unit = Column(String(20))
     exposure_time = Column(Integer)
     n_insect_tested = Column(Integer)
     n_insect_susceptible = Column(Integer)
@@ -313,8 +387,6 @@ class FactInsecticideResistance(Base):
     vgsc_generation = Column(String)
     mortality = Column(Float)
     resistance_status = Column(String(30))
-
-    # Relationships
     location = relationship("DimLocation")
     insecticide = relationship("DimInsecticide")
     test_type = relationship("DimResistanceTestType")
@@ -326,14 +398,23 @@ class FactInsecticideResistance(Base):
         UniqueConstraint(
             "location_id", "date_id", "vector_code", "insecticide_code",
             "test_type_code", "source_code", "concentration",
+            "concentration_unit",
             name="uq_fact_ir_natural",
+        ),
+        Index(
+            "uq_fact_ir_null_concentration",
+            "location_id", "date_id", "vector_code", "insecticide_code",
+            "test_type_code", "source_code",
+            unique=True,
+            sqlite_where=text("concentration IS NULL"),
+            postgresql_where=text("concentration IS NULL"),
         ),
         Index("idx_fact_resistance_insecticide", "insecticide_code"),
         Index("idx_fact_resistance_source", "source_code"),
         Index("idx_fact_resistance_date", "date_id"),
         Index("idx_fact_resistance_vector", "vector_code"),
     )
-
+        
 
 class FactBionomics(Base):
     __tablename__ = "fact_bionomics"
@@ -343,14 +424,11 @@ class FactBionomics(Base):
     date_id = Column(String(10), ForeignKey("dim_time.date_id"), nullable=False)
     vector_code = Column(String(100), ForeignKey("dim_vector.vector_code"), nullable=False)
     source_code = Column(String(100), ForeignKey("dim_source.source_code"), nullable=False)
-
     biting_rate = Column(Float)
     feeding_preference = Column(String(100))
     biting_location = Column(String(100))
     resting_behavior = Column(String(100))
     larval_site_type = Column(String(100))
-
-    # Relationships
     location = relationship("DimLocation")
     source = relationship("DimSource")
     time = relationship("DimTime", foreign_keys=[date_id])
@@ -374,18 +452,17 @@ class FactIntervention(Base):
     location_id = Column(Integer, ForeignKey("dim_location.location_id"), nullable=False)
     date_start = Column(String(10), ForeignKey("dim_time.date_id"), nullable=False)
     date_end = Column(String(10), ForeignKey("dim_time.date_id"))
-    target_disease_code = Column(String(100), ForeignKey("dim_disease.disease_code"), nullable=False)
+    target_disease_code = Column(
+        String(100), ForeignKey("dim_disease.disease_code"), nullable=False
+    )
     source_code = Column(String(100), ForeignKey("dim_source.source_code"), nullable=False)
-
-    intervention_type = Column(String(100))
-    coverage = Column(Float)
-
-    # Relationships
     location = relationship("DimLocation")
     start_date = relationship("DimTime", foreign_keys=[date_start])
     end_date = relationship("DimTime", foreign_keys=[date_end])
     target_disease = relationship("DimDisease")
     source = relationship("DimSource")
+    intervention_type = Column(String(100))
+    coverage = Column(Float)
 
     __table_args__ = (
         UniqueConstraint(
@@ -406,18 +483,23 @@ class FactSocioeconomicCondition(Base):
     socio_id = Column(Integer, primary_key=True, autoincrement=True)
     location_id = Column(Integer, ForeignKey("dim_location.location_id"), nullable=False)
     year = Column(Integer, nullable=False)
-    indicator_code = Column(String(100), ForeignKey("dim_socioeconomic_indicator.indicator_code"), nullable=False)
-    source_code = Column(String(100), ForeignKey("dim_source.source_code"), nullable=False)
-
-    indicator_value = Column(Float)
-
-    # Relationships
+    indicator_code = Column(
+        String(100),
+        ForeignKey("dim_socioeconomic_indicator.indicator_code"),
+        nullable=False,
+    )
     location = relationship("DimLocation")
     indicator = relationship("DimSocioeconomicIndicator")
     source = relationship("DimSource")
-
+    source_code = Column(String(100), ForeignKey("dim_source.source_code"), nullable=False)
+    indicator_value = Column(Float)
+    
     __table_args__ = (
-        UniqueConstraint("location_id", "year", "indicator_code", name="uq_socio_loc_year_indicator"),
+        # source_code: two products can publish one indicator for one cell-year.
+        UniqueConstraint(
+            "location_id", "year", "indicator_code", "source_code",
+            name="uq_socio_loc_year_indicator",
+        ),
         Index("idx_fact_socio_location", "location_id"),
         Index("idx_fact_socio_year", "year"),
         Index("idx_fact_socio_indicator", "indicator_code"),
@@ -432,14 +514,11 @@ class FactHealthFacility(Base):
     facility_code = Column(String(100), unique=True, nullable=False)
     location_id = Column(Integer, ForeignKey("dim_location.location_id"), nullable=False)
     source_code = Column(String(100), ForeignKey("dim_source.source_code"), nullable=False)
-
     name = Column(String(1000))
     lat = Column(Float)
     lon = Column(Float)
     type = Column(String(100))
     catchment_population = Column(Integer)
-
-    # Relationships
     location = relationship("DimLocation")
     source = relationship("DimSource")
 
@@ -458,16 +537,13 @@ class FactDiseaseBurden(Base):
     disease_code = Column(String(100), ForeignKey("dim_disease.disease_code"), nullable=False)
     pathogen_species = Column(String(50), nullable=True)
     source_code = Column(String(100), ForeignKey("dim_source.source_code"), nullable=False)
-
+    location = relationship("DimLocation")
+    disease = relationship("DimDisease")
+    source = relationship("DimSource")
     incidence_rate = Column(Float)
     prevalence_rate = Column(Float)
     mortality_rate = Column(Float)
     cases_mean = Column(Float)
-
-    # Relationships
-    location = relationship("DimLocation")
-    disease = relationship("DimDisease")
-    source = relationship("DimSource")
 
     __table_args__ = (
         UniqueConstraint(
@@ -488,17 +564,19 @@ class FactEnvironment(Base):
     fact_env_id = Column(Integer, primary_key=True, autoincrement=True)
     location_id = Column(Integer, ForeignKey("dim_location.location_id"), nullable=False)
     date_id = Column(String(10), ForeignKey("dim_time.date_id"), nullable=False)
-    variable = Column(String(100), nullable=False)   # e.g., 'temperature_mean', 'rainfall_total'
+    variable = Column(String(100), nullable=False)   # 'temperature_mean', 'rainfall_total'
     value = Column(Float, nullable=False)
     source_code = Column(String(100), ForeignKey("dim_source.source_code"), nullable=False)
-
-    # Relationships
     location = relationship("DimLocation")
     time = relationship("DimTime", foreign_keys=[date_id])
     source = relationship("DimSource")
 
     __table_args__ = (
-        UniqueConstraint("location_id", "date_id", "variable", name="uq_env_loc_date_var"),
+        # source_code: a second climate product must not overwrite the first.
+        UniqueConstraint(
+            "location_id", "date_id", "variable", "source_code",
+            name="uq_env_loc_date_var",
+        ),
         Index("idx_fact_env_location", "location_id"),
         Index("idx_fact_env_date", "date_id"),
         Index("idx_fact_env_variable", "variable"),
