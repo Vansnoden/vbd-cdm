@@ -158,10 +158,13 @@ cfg <- res$cfg %||% list()
 
 .write("Locations resolved:       ", nrow(res$locations %||% data.frame()))
 if (!is.null(res$locations) && nrow(res$locations) > 0) {
-  .print_df(
-    as.data.frame(table(res$locations$admin_level)),
-    caption = "  by admin_level:"
+  by_class <- as.data.frame(
+    table(class = res$locations$location_class,
+          tier  = ifelse(is.na(res$locations$admin_level),
+                         "(none)", res$locations$admin_level))
   )
+  .print_df(by_class[by_class$Freq > 0, , drop = FALSE],
+            caption = "  by location_class and admin_level:")
 }
 
 .write("Grid locations resolved:  ", nrow(res$grid_locations %||% data.frame()))

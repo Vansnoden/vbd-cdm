@@ -4,6 +4,7 @@ lon,dim_location,centroid_lon,cast,"{""type"": ""float""}",True,,,
 ,dim_location,name,concat,"{""columns"":[""lon"",""lat""],""separator"":""/""}",True,,,
 ,dim_location,location_code,concat,"{""columns"":[""lon"",""lat""],""separator"":""/""}",True,,,
 ,dim_location,admin_level,none,,False,,grid,
+,dim_location,location_class,none,,False,,grid,
 
 ,dim_source,source_code,none,,True,,ERA5,
 ,dim_source,source_name,none,,True,,ECMWF ERA5-Land,

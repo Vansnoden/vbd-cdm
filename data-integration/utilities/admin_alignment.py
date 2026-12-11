@@ -494,6 +494,16 @@ def resolve_parent_locations(session, *,
         """True when the row itself is the boundary unit named by ``gid``."""
         return _text(record.get("location_code")) == gid and _is_boundary(record)
 
+    def _declared_country(record: Optional[Mapping[str, Any]]) -> str:
+        """A row's ISO2 country, upper-cased, or ''."""
+        return _text((record or {}).get("country_code")).upper()
+
+    def _countries_disagree(left: Optional[Mapping[str, Any]],
+                            right: Optional[Mapping[str, Any]]) -> bool:
+        """True when both rows declare a country and the two differ."""
+        a, b = _declared_country(left), _declared_country(right)
+        return bool(a) and bool(b) and a != b    
+
     def _is_grid(record: "pd.Series") -> bool:
         """Whether the row is a grid cell, from its class first."""
         declared = _class_of(record.get("location_class"))
@@ -555,18 +565,23 @@ def resolve_parent_locations(session, *,
 
     updates: List[Dict[str, Any]] = []
     admin_level_set = parents_set = 0
+    refused_cross_country: List[int] = []
 
     for location_id, (gid, admin_level) in sorted(placed.items()):
         current = frame_by_id.get(location_id) or {}
         parent_id: Optional[int] = None
+        container = gid_to_location.get(gid)
+
         if _owns_gid(current, gid):
             parent_id, _code = _parent_of_gid(gid)
+        elif container is not None and container != location_id:
+            if _countries_disagree(current, frame_by_id.get(container)):
+                # A source that declares one country is not placed inside another.
+                refused_cross_country.append(location_id)
+                continue
+            parent_id = container
         else:
-            containing = gid_to_location.get(gid)
-            if containing is not None and containing != location_id:
-                parent_id = containing
-            else:
-                parent_id, _code = _parent_of_gid(gid)
+            parent_id, _code = _parent_of_gid(gid)
 
         entry: Dict[str, Any] = {"location_id": location_id,
                                  "admin_level": None,
@@ -609,6 +624,19 @@ def resolve_parent_locations(session, *,
                     grid_parented += 1
 
     written = _apply_updates(session, updates, dry_run)
+
+    if refused_cross_country and not dry_run:
+        for start in range(0, len(refused_cross_country), MAX_IN_VARS):
+            chunk = refused_cross_country[start:start + MAX_IN_VARS]
+            session.execute(text(
+                "UPDATE dim_location SET parent_location_id = NULL "
+                "WHERE location_id = :i"),
+                [{"i": value} for value in chunk])
+        session.commit()
+        logger.warning(
+            "  %d location(s) declare a country their containing unit does not "
+            "match; they were left unparented rather than placed in another "
+            "country's chain.", len(refused_cross_country))    
 
     unmatched = len(frame) - len(placed) - int(frame["_is_grid"].sum())
     logger.info(

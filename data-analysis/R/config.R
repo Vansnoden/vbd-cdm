@@ -6,11 +6,18 @@
 # Two top-level blocks:
 #   vbd-cdm-analysis : what to analyse
 #   database         : where the CDM lives
+
+# ---------------------------------------------------------------------------
+# Vocabulary of the two location columns
 #
-# The `config` package is NOT used. Its config::get() requires a `default:`
-# block at the top level of config.yml as a fallback, which conflicts with
-# the two-block layout. Reading the file directly with yaml::read_yaml()
-# avoids the reshuffling that config::get() would otherwise force.
+# admin_level answers "which tier contains this row": admin0..admin3 or NULL.
+# location_class answers "what is this row": boundary, grid, site, occurrence.
+# They are different questions and neither may be used for the other.
+# ---------------------------------------------------------------------------
+
+CDM_ADMIN_TIERS <- c("admin0", "admin1", "admin2", "admin3")
+
+CDM_LOCATION_CLASSES <- c("boundary", "grid", "site", "occurrence")
 
 # ---------------------------------------------------------------------------
 # Internal: read config.yml once per call
@@ -93,22 +100,100 @@ normalize_all_list <- function(x) {
   vals
 }
 
+#' Normalise an admin_level to a tier, or NULL.
+#'
+#' `admin_level` holds the tier that contains a row, and nothing else. A
+#' location class is rejected here because accepting it would put "grid" in a
+#' column that every downstream query reads as a tier.
+#'
+#' @noRd
+normalize_admin_level <- function(x) {
+  if (is.null(x)) return(NULL)
+  if (is.list(x) && length(x) == 0) return(NULL)
+  vals <- unlist(x, use.names = FALSE)
+  if (length(vals) == 0) return(NULL)
+  vals <- trimws(tolower(as.character(vals)))
+  vals <- vals[nzchar(vals)]
+  if (length(vals) == 0) return(NULL)
+  if (length(vals) > 1) {
+    cli::cli_abort(c(
+      "admin_level takes one tier, not a list.",
+      "x" = "Got {.val {vals}}."
+    ))
+  }
+  val <- vals[[1]]
+  if (val == "country") return("admin0")
+  if (val %in% CDM_ADMIN_TIERS) return(val)
+  if (val %in% CDM_LOCATION_CLASSES) {
+    cli::cli_abort(c(
+      "{.val {val}} is a location class, not an administrative tier.",
+      "i" = "admin_level holds only {.val {CDM_ADMIN_TIERS}}.",
+      "i" = "A grid cell carries a class of 'grid' and the tier that contains it."
+    ))
+  }
+  cli::cli_abort(c(
+    "Unknown admin_level {.val {val}}.",
+    "i" = "Expected one of {.val {CDM_ADMIN_TIERS}} or {.val {'country'}}."
+  ))
+}
+
+#' Normalise a location_class, or NULL.
+#' @noRd
+normalize_location_class <- function(x) {
+  if (is.null(x)) return(NULL)
+  vals <- unlist(x, use.names = FALSE)
+  if (length(vals) == 0) return(NULL)
+  vals <- trimws(tolower(as.character(vals)))
+  vals <- vals[nzchar(vals)]
+  if (length(vals) == 0) return(NULL)
+  bad <- setdiff(vals, CDM_LOCATION_CLASSES)
+  if (length(bad) > 0) {
+    cli::cli_abort(c(
+      "Unknown location_class {.val {bad}}.",
+      "i" = "Expected one of {.val {CDM_LOCATION_CLASSES}}."
+    ))
+  }
+  vals
+}
+
+#' Normalise the `study_area:` block into `list(admin_level, names)`.
+#' @noRd
+normalize_study_area <- function(x) {
+  empty <- list(admin_level = NULL, names = NULL)
+  if (is.null(x)) return(empty)
+  if (!is.list(x)) {
+    cli::cli_abort(c(
+      "`study_area` must be a mapping with `admin_level` and `names`.",
+      "x" = "Got {.cls {class(x)}}."
+    ))
+  }
+  if (!is.null(names(x)) && all(nzchar(names(x)))) {
+    block <- x
+  } else {
+    block <- tryCatch(.normalize_db_block(x), error = function(e) NULL)
+    if (is.null(block)) {
+      cli::cli_abort("`study_area` must be a mapping, not a bare list.")
+    }
+  }
+  unknown <- setdiff(names(block), c("admin_level", "names"))
+  if (length(unknown) > 0) {
+    cli::cli_abort(c(
+      "Unknown key(s) in `study_area`: {.val {unknown}}.",
+      "i" = "Accepted: {.field admin_level}, {.field names}."
+    ))
+  }
+  list(
+    admin_level = normalize_admin_level(block$admin_level),
+    names       = normalize_all_list(block$names)
+  )
+}
+
 #' Coerce a YAML block into a named list.
-#'
-#' Handles both forms:
-#'   sqlite:
-#'     db_path: "..."          -> list(db_path = "...")
-#'
-#'   sqlite:
-#'     - db_path: "..."        -> list(db_path = "...")
-#'
 #' @noRd
 .normalize_db_block <- function(x) {
   if (is.null(x) || length(x) == 0) return(NULL)
   if (!is.list(x)) return(NULL)
-  # Plain dict — names are non-empty for every element.
   if (!is.null(names(x)) && all(nzchar(names(x)))) return(x)
-  # List of single-key dicts — merge.
   merged <- list()
   for (item in x) {
     if (is.list(item) && !is.null(names(item))) {
@@ -119,10 +204,6 @@ normalize_all_list <- function(x) {
 }
 
 #' Resolve the `database:` block into (db_path, db_url).
-#'
-#' Priority: postgres block > sqlite block > DATABASE_URL env var.
-#' Returns list(db_path = , db_url = ), either of which may be NULL.
-#'
 #' @noRd
 resolve_database <- function(db_block) {
   db_block <- .normalize_db_block(db_block)
@@ -163,30 +244,30 @@ resolve_database <- function(db_block) {
 #' Build a run configuration
 #'
 #' @param study_name              Human-readable study name.
-#' @param countries               Character vector of ISO alpha-2 codes, or
-#'                                NULL / "ALL" for every country.
-#' @param locations               Character vector of location names, matched
-#'                                exactly or as substrings against
-#'                                dim_location.name. NULL / "ALL" for every
-#'                                location inside the country filter.
+#' @param countries               ISO alpha-2 codes, or NULL for every country.
+#' @param locations               Location names matched against
+#'                                dim_location.name, or NULL for every location
+#'                                inside the country filter.
+#' @param study_area              `list(admin_level = , names = )`. When names
+#'                                is set it supplies `locations`, and
+#'                                admin_level restricts the match to one tier.
+#' @param admin_level             Tier to match names at. Overrides the value
+#'                                in `study_area` when both are given.
 #' @param start_year,end_year     Integers.
-#' @param diseases                Character vector of dim_disease.disease_code
-#'                                values. NULL / "ALL" for every disease.
-#' @param include_estimated_cases If FALSE (default), query_cases() excludes
-#'                                rows with identification_method_code =
-#'                                'ESTIMATE'.
-#' @param env_variables           Character vector of fact_environment
-#'                                variable names.
-#' @param species_filter          Character vector of species names matched
-#'                                against dim_vector.species_name.
-#'                                NULL / "ALL" for every species.
+#' @param diseases                dim_disease.disease_code values, or NULL.
+#' @param include_estimated_cases Include rows with
+#'                                identification_method_code = 'ESTIMATE'.
+#' @param env_variables           fact_environment variable names.
+#' @param species_filter          dim_vector.species_name values, or NULL.
 #' @param max_lag_months          Integer, maximum lag for lag analyses.
 #' @param db_path                 SQLite database path (may be NULL).
-#' @param db_url                  Full connection URL for Postgres (may be NULL).
+#' @param db_url                  Full connection URL (may be NULL).
 #' @param output_dir              Where targets writes figures/data/reports.
 new_analysis_config <- function(study_name,
                                 countries               = NULL,
                                 locations               = NULL,
+                                study_area              = NULL,
+                                admin_level             = NULL,
                                 start_year              = 1990L,
                                 end_year                = 2024L,
                                 diseases                = NULL,
@@ -201,8 +282,32 @@ new_analysis_config <- function(study_name,
   countries <- normalize_all_list(countries)
   if (!is.null(countries)) countries <- toupper(countries)
   
+  area <- normalize_study_area(study_area)
   locations <- normalize_all_list(locations)
-  diseases  <- normalize_all_list(diseases)
+  
+  if (!is.null(locations) && !is.null(area$names)) {
+    same <- identical(sort(locations), sort(area$names))
+    if (!same) {
+      cli::cli_abort(c(
+        "`locations` and `study_area.names` both set and they disagree.",
+        "x" = "locations:        {.val {locations}}",
+        "x" = "study_area.names: {.val {area$names}}",
+        "i" = "Use `study_area` with `admin_level`, or `locations` alone."
+      ))
+    }
+  }
+  if (is.null(locations)) locations <- area$names
+  
+  admin_level <- normalize_admin_level(admin_level %||% area$admin_level)
+  
+  if (!is.null(admin_level) && is.null(locations)) {
+    cli::cli_warn(c(
+      "`study_area.admin_level` is set with no names.",
+      "i" = "Every {.val {admin_level}} unit in the country filter will be used."
+    ))
+  }
+  
+  diseases <- normalize_all_list(diseases)
   
   env_variables <- as.character(unlist(env_variables, use.names = FALSE))
   if (length(env_variables) == 0) {
@@ -216,6 +321,9 @@ new_analysis_config <- function(study_name,
       study_name              = study_name,
       countries               = countries,
       locations               = locations,
+      admin_level             = admin_level,
+      study_area              = list(admin_level = admin_level,
+                                     names = locations),
       start_year              = as.integer(start_year),
       end_year                = as.integer(end_year),
       diseases                = diseases,

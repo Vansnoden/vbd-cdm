@@ -70,6 +70,7 @@ cfg <- new_analysis_config(
   study_name              = read_cfg("study_name"),
   countries               = read_cfg_opt("countries"),
   locations               = read_cfg_opt("locations"),
+  study_area              = read_cfg_opt("study_area"),
   start_year              = read_cfg("start_year"),
   end_year                = read_cfg("end_year"),
   diseases                = read_cfg_opt("diseases"),
@@ -84,6 +85,7 @@ cfg <- new_analysis_config(
     if (is.null(od)) "outputs/analysis" else od
   }
 )
+
 
 # ---------------------------------------------------------------------------
 # Output directories
@@ -107,32 +109,30 @@ list(
   # 1. Data extraction
   # =========================================================================
   
-  # Administrative locations. Grid cells are excluded — see the resolver
-  # docstring. These are the rows every fact query except environment joins
-  # against.
+  # Study-area locations a fact row can point at: boundary units, sites and
+  # occurrences. Grid cells are excluded here and resolved by the next target.
   tar_target(
     locations,
     resolve_location_ids(
-      countries = cfg$countries,
-      locations = cfg$locations,
-      db_path   = cfg$db_path,
-      db_url    = cfg$db_url,
+      countries   = cfg$countries,
+      locations   = cfg$locations,
+      admin_level = cfg$admin_level,
+      db_path     = cfg$db_path,
+      db_url      = cfg$db_url,
       descendants = TRUE
     )
   ),
   
-  # Grid cells. The environment side of the CDM is stored on grid pixels
-  # (admin_level = 'grid'), which the Python consolidation step labels as
-  # "<region> (Climate Grid)". Vector observations, cases, and resistance
-  # tests never point at grid cells, so they get their own target here and
-  # the environment query uses this one instead.
+  # The grid cells over the same area, from the same walk. The environment
+  # query reads this set; nothing else does.
   tar_target(
     grid_locations,
     resolve_grid_location_ids(
-      countries = cfg$countries,
-      locations = cfg$locations,
-      db_path   = cfg$db_path,
-      db_url    = cfg$db_url
+      countries   = cfg$countries,
+      locations   = cfg$locations,
+      admin_level = cfg$admin_level,
+      db_path     = cfg$db_path,
+      db_url      = cfg$db_url
     )
   ),
   
@@ -232,7 +232,8 @@ list(
   tar_target(
     qa,
     summarize_available_data(
-      cases_validated, vectors_validated, environment_validated, locations, cfg
+      cases_validated, vectors_validated, environment_validated,
+      locations, cfg, grid_locations
     )
   ),
   

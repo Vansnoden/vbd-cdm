@@ -6,6 +6,7 @@ y,dim_location,centroid_lat,cast,"{""type"": ""float""}",False,,,
 ,dim_location,country_name,none,,False,,Kenya,
 ,dim_location,country_code,none,,False,,KE,
 ,dim_location,admin_level,none,,False,,grid,
+,dim_location,location_class,none,,False,,grid,
 
 ,dim_disease,disease_code,none,,False,,MAL_PV,
 ,dim_disease,disease_name,none,,False,,Malaria (P. vivax),

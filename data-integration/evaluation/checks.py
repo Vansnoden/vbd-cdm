@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+import re
 import pandas as pd
 from sqlalchemy import inspect, text
 
@@ -28,6 +29,7 @@ STATUS_SKIP = "SKIP"
 LOCATION_CLASSES = frozenset({"boundary", "grid", "site", "occurrence"})
 ADMIN_TIERS = frozenset({"admin0", "admin1", "admin2", "admin3"})
 
+GRID_COORDINATE = re.compile(r"^\s*-?\d+(?:\.\d+)?\s*/\s*-?\d+(?:\.\d+)?\s*$")
 
 VOLATILE_COLUMNS = frozenset({
     "loaded_at", "mapped_at", "applied_at", "reviewed_at", "resolved_at",
@@ -200,8 +202,30 @@ def check_location_taxonomy(session) -> Check:
         "FROM dim_location WHERE admin_level = 'admin0' "
         "AND country_code IS NOT NULL GROUP BY 1 HAVING COUNT(*) > 1) AS dup")) or 0
 
+    not_a_unit = 0
+    try:
+        for location_code, name in session.execute(text(
+                "SELECT location_code, name FROM dim_location "
+                "WHERE location_class = 'boundary'")).fetchall():
+            code_text = str(location_code or "")
+            if "/" in code_text or GRID_COORDINATE.match(code_text) or \
+                    GRID_COORDINATE.match(str(name or "")):
+                not_a_unit += 1
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("boundary-unit probe failed: %s", exc)
+
+    mislabelled_grid = 0
+    try:
+        for klass, name in session.execute(text(
+                "SELECT location_class, name FROM dim_location "
+                "WHERE name LIKE '%/%'")).fetchall():
+            if GRID_COORDINATE.match(str(name or "")) and str(klass or "") != "grid":
+                mislabelled_grid += 1
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("grid-name probe failed: %s", exc)
+
     bad = (bad_level + bad_class + boundary_tier + wrong_tier + duplicate_unit
-           + duplicate_root)
+           + duplicate_root + mislabelled_grid)
     counts = {str(row[0] or "(null)"): int(row[1]) for row in session.execute(text(
         "SELECT location_class, COUNT(*) FROM dim_location "
         "GROUP BY location_class ORDER BY 1")).fetchall()}
@@ -212,7 +236,8 @@ def check_location_taxonomy(session) -> Check:
                  f"row(s) without a tier, {wrong_tier} child rows whose tier "
                  f"disagrees with its boundary parent, {duplicate_unit} duplicated "
                  f"boundary unit(s), {duplicate_root} country with two admin0 "
-                 f"rows; classes "
+                 f"rows, {mislabelled_grid} coordinate-pair name(s) not classed "
+                 f"grid; classes "
                  + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
 
 
@@ -837,6 +862,59 @@ def check_admin_chain(session) -> Check:
     return Check("C19", title, STATUS_PASS, metric, detail)
     
 
+
+def check_parent_country(session) -> Check:
+    """The country a location reaches by parent is the country it declares."""
+    title = "a location reaches its own country, not a neighbour"
+    tables = _tables(session)
+    if "dim_location" not in tables:
+        return Check("C21", title, STATUS_SKIP, None, "dim_location is absent")
+    total = _scalar(session, "SELECT COUNT(*) FROM dim_location") or 0
+    if not total:
+        return Check("C21", title, STATUS_SKIP, None, "dim_location is empty")
+    parented = _scalar(session, (
+        "SELECT COUNT(*) FROM dim_location "
+        "WHERE parent_location_id IS NOT NULL")) or 0
+    if not parented:
+        return Check("C21", title, STATUS_SKIP, None,
+                     "no location has a parent, so none reaches a country")
+
+    walk = f"""
+        WITH RECURSIVE up(origin, own, node, root, depth) AS (
+            SELECT d.location_id,
+                   UPPER(TRIM(COALESCE(d.country_code, ''))),
+                   d.parent_location_id, '', 0
+            FROM dim_location d WHERE d.parent_location_id IS NOT NULL
+            UNION ALL
+            SELECT u.origin, u.own, p.parent_location_id,
+                   CASE WHEN p.admin_level = 'admin0'
+                        THEN UPPER(TRIM(COALESCE(p.country_code, '')))
+                        ELSE u.root END,
+                   u.depth + 1
+            FROM up u JOIN dim_location p ON p.location_id = u.node
+            WHERE u.depth <= {CHAIN_DEPTH_LIMIT} AND u.node IS NOT NULL
+        )
+    """
+    try:
+        conflict = _scalar(session, walk + (
+            "SELECT COUNT(DISTINCT origin) FROM up "
+            "WHERE root <> '' AND own <> '' AND root <> own")) or 0
+        adopted = _scalar(session, walk + (
+            "SELECT COUNT(DISTINCT origin) FROM up "
+            "WHERE root <> '' AND own = ''")) or 0
+    except Exception as exc:
+        return Check("C21", title, STATUS_FAIL, None,
+                     f"recursive walk failed: {exc}")
+
+    status = STATUS_FAIL if conflict else (STATUS_WARN if adopted else STATUS_PASS)
+    detail = (f"{parented} parented location(s): {conflict} reach a country their "
+              f"own country_code contradicts, {adopted} carry no country_code and "
+              f"were adopted by the root they reach")
+    return Check("C21", title, status,
+                 None if not parented else round(1 - conflict / parented, 6),
+                 detail)
+
+
 def run_checks(session, audit: Optional[Dict[str, Any]] = None) -> List[Check]:
     """Run every verification check in a fixed order."""
     return [
@@ -860,6 +938,7 @@ def run_checks(session, audit: Optional[Dict[str, Any]] = None) -> List[Check]:
         check_gold_standard(session),
         check_admin_chain(session),
         check_location_taxonomy(session),
+        check_parent_country(session),
     ]
 
 def governed_summary(session) -> pd.DataFrame:
@@ -1055,6 +1134,7 @@ def content_digest(session, tables: Optional[Iterable[str]] = None, *,
         "rows": rows_total,
         "digest": hashlib.sha256(payload.encode("utf-8")).hexdigest(),
     }
+
 
 
 __all__ = [

@@ -13,13 +13,14 @@
 #' @param vectors      Output of `query_vectors()`.
 #' @param environment  Output of `query_environment()`.
 #' @param locations    Output of `resolve_location_ids()`.
+#' @param grid_locations Output of `resolve_grid_location_ids()`.
 #' @param cfg          Analysis config.
 #' @return A named list of tibbles: `tables`, `species`, `environment_vars`,
-#'   `monthly_cases`.
+#'   `monthly_cases`, `locations_by_class`, `grid_scope`.
 #' @export
 summarize_available_data <- function(cases, vectors, environment,
-                                     locations, cfg) {
-  # Quarto-safe empty string.
+                                     locations, cfg,
+                                     grid_locations = NULL) {
   .emptydate <- function(x) {
     if (is.null(x) || length(x) == 0 || is.na(x)) "" else as.character(x)
   }
@@ -46,6 +47,31 @@ summarize_available_data <- function(cases, vectors, environment,
     tbl("environment", environment)
   )
   
+  # Two questions, two tables. A tier alone does not say whether a row is a
+  # unit, a pixel or a sampling place, so both are reported.
+  locations_by_class <- if (nrow(locations) > 0 &&
+                            "location_class" %in% names(locations)) {
+    locations |>
+      dplyr::count(.data$location_class, .data$admin_level,
+                   name = "n_locations", sort = TRUE)
+  } else {
+    tibble::tibble(location_class = character(), admin_level = character(),
+                   n_locations = integer())
+  }
+  
+  grid_scope <- tibble::tibble(
+    measure = c("grid cells in scope",
+                "grid cells with a containing tier",
+                "grid cells with no tier"),
+    n       = c(
+      if (is.null(grid_locations)) 0L else nrow(grid_locations),
+      if (is.null(grid_locations) || nrow(grid_locations) == 0) 0L
+      else sum(!is.na(grid_locations$admin_level)),
+      if (is.null(grid_locations) || nrow(grid_locations) == 0) 0L
+      else sum(is.na(grid_locations$admin_level))
+    )
+  )
+  
   species <- if ("species_name" %in% names(vectors) && nrow(vectors) > 0) {
     vectors |>
       dplyr::filter(!is.na(.data$species_name), .data$species_name != "") |>
@@ -55,7 +81,8 @@ summarize_available_data <- function(cases, vectors, environment,
   }
   
   env_vars <- if (nrow(environment) > 0) {
-    vars <- intersect(c("t2m", "tp", "d2m"), names(environment))
+    vars <- setdiff(names(environment), c("date", "year", "month", "period"))
+    vars <- vars[vapply(environment[vars], is.numeric, logical(1))]
     tibble::tibble(
       variable = vars,
       n_values = vapply(vars, function(v) sum(!is.na(environment[[v]])),
@@ -79,10 +106,12 @@ summarize_available_data <- function(cases, vectors, environment,
   }
   
   list(
-    config           = cfg,
-    tables           = tables,
-    species          = species,
-    environment_vars = env_vars,
-    monthly_cases    = monthly_cases
+    config             = cfg,
+    tables             = tables,
+    locations_by_class = locations_by_class,
+    grid_scope         = grid_scope,
+    species            = species,
+    environment_vars   = env_vars,
+    monthly_cases      = monthly_cases
   )
 }

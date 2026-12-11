@@ -1025,6 +1025,7 @@ def _nearest_index(glat, glon, alat, alon, chunk: int = 2000):
     return out
 
 
+
 class DataConsolidator:
     """Consolidation phases over one CDM session."""
 
@@ -1098,6 +1099,63 @@ class DataConsolidator:
             return None
         return _country_iso2(code) if code else None
 
+
+    def _detach_cross_country_parents(self, dry_run: bool = False,
+                                      limit: int = 10) -> Dict[str, Any]:
+        """Unparent every place whose declared country contradicts its parent's."""
+        # The alignment pass can only refuse a placement it is making, so a row it
+        # never placed keeps whatever parent an earlier run gave it. The invariant
+        # has to hold over the whole table, not only at the moment of placement.
+        has_class = self._has_column("dim_location", "location_class")
+        select_class = "c.location_class" if has_class else "NULL"
+        rows = self.session.execute(text(
+            "SELECT c.location_id, c.name, c.country_code, "
+            f"       {select_class} AS location_class, c.origin, "
+            "       p.name AS parent_name, p.country_code AS parent_country "
+            "FROM dim_location c JOIN dim_location p "
+            "  ON p.location_id = c.parent_location_id "
+            "WHERE c.country_code IS NOT NULL AND TRIM(c.country_code) <> '' "
+            "  AND p.country_code IS NOT NULL AND TRIM(p.country_code) <> '' "
+            "  AND UPPER(TRIM(c.country_code)) <> UPPER(TRIM(p.country_code))"
+        )).mappings().all()
+
+        detach: List[Dict[str, Any]] = []
+        samples: List[Dict[str, Any]] = []
+        for row in rows:
+            declared = _text_class(row["location_class"])
+            is_place = (declared != "boundary" if declared is not None
+                        else str(row["origin"] or "").strip().lower() != "boundary")
+            if not is_place:
+                continue
+            detach.append({"location_id": int(row["location_id"])})
+            if len(samples) < max(0, int(limit)):
+                samples.append({"location_id": int(row["location_id"]),
+                                "name": row["name"],
+                                "declared": row["country_code"],
+                                "parent": row["parent_name"],
+                                "parent_country": row["parent_country"]})
+
+        if detach and not dry_run:
+            statement = text(
+                "UPDATE dim_location SET parent_location_id = NULL "
+                "WHERE location_id = :location_id")
+            for start in range(0, len(detach), MAX_IN_VARS):
+                self.session.execute(statement, detach[start:start + MAX_IN_VARS])
+            self.session.commit()
+
+        if detach:
+            logger.warning(
+                "  %d location(s) declared a country their parent's chain does not "
+                "belong to; they were detached%s",
+                len(detach), " (dry run)" if dry_run else "")
+            for sample in samples:
+                logger.warning("    %s %r declares %s but its parent %r is in %s",
+                               sample["location_id"], sample["name"],
+                               sample["declared"], sample["parent"],
+                               sample["parent_country"])
+        return {"detached": len(detach), "samples": samples,
+                "dry_run": bool(dry_run)}
+                
 
     def standardize_country_codes(self, *, dry_run: bool = False,
                                   fill_from_geometry: bool = True,
@@ -1345,6 +1403,10 @@ class DataConsolidator:
         merge_report = self._merge_locations_by_identity(dry_run=dry_run)
         rebuilt = self._rebuild_admin_hierarchy_from_standard_code(dry_run=dry_run)
         grid_parents = self._assign_grid_parents(dry_run=dry_run)
+        # Invariant, not a placement rule: runs after every writer of
+        # parent_location_id, because a row geometry never placed keeps whatever
+        # parent an earlier run gave it.
+        cross_country = self._detach_cross_country_parents(dry_run=dry_run)
         classes = ({"status": "dry_run"} if dry_run
                    else self.normalize_location_classes(dry_run=False))
         name_duplicates = self._location_name_duplicates(limit=50)
@@ -1377,12 +1439,14 @@ class DataConsolidator:
         merged_count = sum(len(e.get("duplicate_codes") or []) for e in merged_groups)
         chain_created = int((chained or {}).get("created", 0) or 0)
         chain_adopted = int((chained or {}).get("adopted", 0) or 0)
+        detached = int((cross_country or {}).get("detached", 0) or 0)
 
         summary = {
             "original_count": before, "final_count": after,
             "country_standard": country_report, "country_codes_filled": filled,
             "location_classes_before": classes_before,
             "location_classes": classes, "country_rows": country_rows,
+            "cross_country_detached": cross_country,
             "admin_chain": chained, "chained_rows": chain_created + chain_adopted,
             "parents_resolved": parents_resolved, "repaired_parents": repaired,
             "hierarchy_rebuilt": rebuilt, "grid_count": grid_count,
@@ -1399,10 +1463,11 @@ class DataConsolidator:
 
         logger.info("  locations: %d -> %d row(s) (%d merged across %d identity "
                     "group(s)), %d country row(s) standardised, %d parent(s) "
-                    "repaired, %d grid cell(s) parented, %d same-name group(s) kept "
-                    "distinct%s", before, after, merged_count, len(merged_groups),
-                    filled, repaired.get("total", 0),
-                    int((grid_parents or {}).get("assigned", 0)),
+                    "repaired, %d grid cell(s) parented, %d cross-country "
+                    "parent(s) detached, %d same-name group(s) kept distinct%s",
+                    before, after, merged_count, len(merged_groups), filled,
+                    repaired.get("total", 0),
+                    int((grid_parents or {}).get("assigned", 0)), detached,
                     len(name_duplicates), " (dry run)" if dry_run else "")
         logger.info("  boundary chain: %d created, %d adopted, %d updated; "
                     "%d duplicate country row(s) merged into their root; %d "
@@ -1417,7 +1482,7 @@ class DataConsolidator:
                 "country, so a study-area name cannot reach them. C19 reports "
                 "this as a failure until it is zero.", stranded)
         return summary
-        
+
     
     def _boundary_index_for(self, path: Any, precision: Optional[float] = 1e-5,
                             ) -> Optional[_BoundaryIndex]:
@@ -1475,9 +1540,12 @@ class DataConsolidator:
         admin_levels = tuple((getattr(pack, "admin_level_map", {}) or {}).values())
         vocabulary_id = getattr(pack, "vocabulary_id", None)
 
+        has_class = self._has_column("dim_location", "location_class")
+        select_class = "location_class" if has_class else "NULL"
         try:
             rows = self.session.execute(text(
                 "SELECT location_id, name, location_code, admin_level, "
+                f"       {select_class} AS location_class, "
                 "       country_code, country_name, centroid_lat, centroid_lon, "
                 "       parent_location_id, concept_id "
                 "FROM dim_location ORDER BY location_id")).mappings().all()
@@ -1566,12 +1634,17 @@ class DataConsolidator:
             text_code = str(row["location_code"] or "").strip()
             label = str(row["admin_level"] or "").strip()
             country = str(row["country_code"] or "").strip().upper()
-            is_admin = bool(label) and (not admin_levels or label in admin_levels)
-
-            is_grid = bool(grid_level) and label == grid_level
-            if not is_grid:
-                is_grid = bool(GRID_NAME_RE.match(text_name)
-                               or GRID_NAME_RE.match(text_code))
+            declared = _text_class(row["location_class"])
+            if declared is not None:
+                is_admin = declared == "boundary"
+                is_grid = declared == "grid"
+            else:
+                is_admin = bool(label) and (not admin_levels
+                                            or label in admin_levels)
+                is_grid = bool(grid_level) and label == grid_level
+                if not is_grid:
+                    is_grid = bool(GRID_NAME_RE.match(text_name)
+                                   or GRID_NAME_RE.match(text_code))
             if is_grid and not include_grid:
                 report["grid_skipped"] += 1
                 continue
@@ -1809,16 +1882,16 @@ class DataConsolidator:
         return self.resolve_location_names(**kwargs)
 
 
-    def _merge_locations_by_identity(self, dry_run: bool = False) -> Dict[str, Any]:
+    def _merge_locations_by_identity(self, dry_run: bool = False,
+                                     max_delete_share: float = 0.02,
+                                     force: bool = False) -> Dict[str, Any]:
         """Merge rows whose ``standard_code`` is their own identity."""
-        # A6b stamps the containing unit's GID onto every place it parents, so two
-        # trap sites in one ward share a standard_code and are NOT the same place.
-        # Only a boundary unit, or a row whose location_code already is that GID,
-        # carries its own identity in standard_code; the rest is a container.
+        # Ownership is never read from location_class: that is the column this
+        # pass can have been handed wrongly, and merging on it deleted every
+        # parented place the first time it happened. And a merge that plans to
+        # remove more than max_delete_share of dim_location is a defect, not a
+        # merge, so it refuses unless forced.
         def _owns_code(record: Any) -> bool:
-            declared = _text_class(getattr(record, "location_class", None))
-            if declared is not None:
-                return declared == "boundary"
             origin = str(getattr(record, "origin", "") or "").strip().lower()
             if origin == "boundary":
                 return True
@@ -1839,25 +1912,46 @@ class DataConsolidator:
             "WHERE standard_code IS NOT NULL AND TRIM(standard_code) <> '' "
             "GROUP BY standard_code HAVING COUNT(*) > 1 "
             "ORDER BY standard_code")).fetchall()
-        merged: List[Dict[str, Any]] = []
-        deleted_total = skipped_total = considered = 0
 
+        plan: List[Tuple[Any, Any, List[Any]]] = []
+        planned_deletes = 0
         for (standard_code,) in keys:
             rows = self.session.query(DimLocation).filter(
                 DimLocation.standard_code == standard_code
             ).order_by(DimLocation.location_id).all()
             members = [row for row in rows if _owns_code(row)]
-            considered += len(members)
             if len(members) < 2:
                 continue
-
             canonical = sorted(members, key=_canonical_rank)[0]
+            duplicates = [row for row in members if row is not canonical]
+            plan.append((standard_code, canonical, duplicates))
+            planned_deletes += len(duplicates)
+
+        total_rows = self._scalar_or_zero("SELECT COUNT(*) FROM dim_location")
+        share = (planned_deletes / total_rows) if total_rows else 0.0
+        if planned_deletes and share > max_delete_share and not force:
+            logger.error(
+                "  dim_location: the identity merge planned to remove %d of %d "
+                "row(s) (%.1f%%), above the %.1f%% guard. NOTHING was deleted. "
+                "This usually means location_class or standard_code has been "
+                "written wrongly; inspect `decided_by` in the class pass and the "
+                "duplicate groups below before forcing.",
+                planned_deletes, total_rows, 100.0 * share,
+                100.0 * max_delete_share)
+            for standard_code, canonical, duplicates in plan[:5]:
+                logger.error("    %s: keep %s, would remove %s", standard_code,
+                             int(canonical.location_id),
+                             [int(d.location_id) for d in duplicates])
+            return {"status": "refused", "table": "dim_location", "merged": [],
+                    "deleted": 0, "skipped_referenced": 0,
+                    "planned": planned_deletes, "share": round(share, 6)}
+
+        merged: List[Dict[str, Any]] = []
+        deleted_total = skipped_total = 0
+        for standard_code, canonical, duplicates in plan:
             canonical_id = int(canonical.location_id)
             duplicate_keys: List[Any] = []
-
-            for duplicate in members:
-                if duplicate is canonical:
-                    continue
+            for duplicate in duplicates:
                 duplicate_key = int(duplicate.location_id)
                 if dry_run:
                     duplicate_keys.append(duplicate_key)
@@ -1896,9 +1990,9 @@ class DataConsolidator:
                     "group_key": f"standard:{standard_code}",
                     "canonical_code": canonical_id,
                     "canonical_name": canonical.name,
-                    "merged_count": len(members),
+                    "merged_count": 1 + len(duplicates),
                     "duplicate_codes": duplicate_keys,
-                    "member_names": [m.name for m in members]})
+                    "member_names": [canonical.name] + [d.name for d in duplicates]})
 
         if deleted_total and not dry_run:
             self.session.commit()
@@ -1909,11 +2003,11 @@ class DataConsolidator:
                          f"them" if skipped_total else ""),
                         " (dry run)" if dry_run else "")
         else:
-            logger.info("  dim_location: %d shared-code row(s), none carrying the "
-                        "same identity twice; nothing merged", considered)
+            logger.info("  dim_location: no duplicate identity group")
         return {"status": "dry_run" if dry_run else "ok", "table": "dim_location",
                 "merged": merged, "deleted": deleted_total,
-                "skipped_referenced": skipped_total}
+                "skipped_referenced": skipped_total, "planned": planned_deletes,
+                "share": round(share, 6)}
 
 
     def _location_name_duplicates(self, limit: int = 50) -> List[Dict[str, Any]]:
@@ -2052,33 +2146,46 @@ class DataConsolidator:
                 "missing_parent": int(missing),
                 "repaired": 0 if dry_run else int(dangling)}
 
+
     def _rebuild_admin_hierarchy_from_standard_code(
             self, dry_run: bool = False) -> Dict[str, Any]:
         """Place unparented rows using the GID's own encoding of its parent."""
+        # The GID grammar names a parent, not a permission: a row detached for
+        # declaring another country must not be handed the same parent back on
+        # the next run, so the country is tested here too.
         rows = self.session.execute(text(
-            "SELECT location_id, standard_code FROM dim_location "
+            "SELECT location_id, standard_code, country_code FROM dim_location "
             "WHERE parent_location_id IS NULL AND standard_code IS NOT NULL "
             "ORDER BY location_id")).fetchall()
         if not rows:
-            return {"examined": 0, "placed": 0}
+            return {"examined": 0, "placed": 0, "refused_cross_country": 0}
         from utilities.admin_alignment import _parent_gid
 
         id_by_gid: Dict[str, int] = {}
-        for loc_id, standard_code, location_code in self.session.execute(text(
-            "SELECT location_id, standard_code, location_code FROM dim_location "
-            "ORDER BY location_id")).fetchall():
+        country_by_id: Dict[int, str] = {}
+        for loc_id, standard_code, location_code, country_code in self.session.execute(
+                text("SELECT location_id, standard_code, location_code, "
+                     "country_code FROM dim_location ORDER BY location_id")
+        ).fetchall():
             for candidate in (standard_code, location_code):
                 gid = str(candidate or "").strip()
                 if gid:
                     id_by_gid.setdefault(gid, int(loc_id))
+            country_by_id[int(loc_id)] = str(country_code or "").strip().upper()
 
-        updates = []
-        for location_id, standard_code in rows:
+        updates: List[Dict[str, Any]] = []
+        refused = 0
+        for location_id, standard_code, country_code in rows:
             parent_gid = _parent_gid(str(standard_code or ""))
             if not parent_gid:
                 continue
             parent_id = id_by_gid.get(parent_gid)
             if parent_id is None or parent_id == int(location_id):
+                continue
+            own = str(country_code or "").strip().upper()
+            theirs = country_by_id.get(parent_id, "")
+            if own and theirs and own != theirs:
+                refused += 1
                 continue
             updates.append({"location_id": int(location_id),
                             "parent_location_id": parent_id})
@@ -2092,7 +2199,13 @@ class DataConsolidator:
         if updates:
             logger.info("  hierarchy: placed %d/%d location(s) from standard_code%s",
                         len(updates), len(rows), " (dry run)" if dry_run else "")
-        return {"examined": len(rows), "placed": len(updates)}
+        if refused:
+            logger.warning(
+                "  hierarchy: %d row(s) were NOT placed from standard_code because "
+                "the parent GID names a different country from the row's own",
+                refused)
+        return {"examined": len(rows), "placed": len(updates),
+                "refused_cross_country": refused}
 
 
     def _rooted_location_ids(self) -> Set[int]:
@@ -2262,9 +2375,21 @@ class DataConsolidator:
                 reattached += 1
             pending.setdefault(record["country"], []).append(record)
 
+        # A cell finds a parent only among its own country's units. Falling back
+        # to the global list attaches a foreign pixel to a Kenyan ward, which is
+        # exactly what C21 refuses.
+        unplaceable = 0
         for country in sorted(pending):
             group = pending[country]
-            pool = by_country.get(country) or candidates
+            pool = by_country.get(country) or []
+            if not pool:
+                unplaceable += len(group)
+                logger.warning(
+                    "  grid parents: %d cell(s) with country %r have no candidate "
+                    "unit in that country, so they were left unparented rather "
+                    "than attached to another country's unit", len(group),
+                    country or "(none)")
+                continue
             nearest = _nearest_index(
                 [r["lat"] for r in group], [r["lon"] for r in group],
                 [r["lat"] for r in pool], [r["lon"] for r in pool])
@@ -2291,9 +2416,10 @@ class DataConsolidator:
         logger.info(
             "  grid parents: %d/%d cell(s) assigned to %r (%d classified by "
             "pattern, %d already chained to a country, %d re-attached because "
-            "their parent reached none, %d without coordinates; countries: %s)%s",
+            "their parent reached none, %d without coordinates, %d with no "
+            "candidate in their own country; countries: %s)%s",
             len(updates), len(grid), target_level, by_pattern, kept, reattached,
-            no_coords,
+            no_coords, unplaceable,
             ", ".join(f"{c}={n}" for c, n in sorted(by_country_counts.items())),
             " (dry run)" if dry_run else "")
         return {"status": "dry_run" if dry_run else "ok",
@@ -2303,7 +2429,9 @@ class DataConsolidator:
                 "assigned": len(updates), "kept": kept, "reattached": reattached,
                 "rooted_candidates": rooted_only,
                 "no_coordinates": no_coords, "matched_by_pattern": by_pattern,
+                "unplaceable_by_country": unplaceable,
                 "by_country": by_country_counts, "dry_run": bool(dry_run)}
+
 
 
     def _consolidate_dimension(self, model_class, name_col: str, code_col: str,
@@ -3737,22 +3865,21 @@ class DataConsolidator:
             return None
 
     def _check_hierarchy(self, registry: Any = None) -> Dict[str, Any]:
-        """How many non-administrative locations carry a parent."""
-        pack = None
-        loaded = _load_registry(registry if registry is not None
-                                else getattr(self, "registry", None))
-        if loaded is not None:
-            try:
-                pack = loaded.select_pack("dim_location.name")
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("no location pack for the hierarchy check: %s", exc)
-        admin_levels = set((getattr(pack, "admin_level_map", {}) or {}).values())
+        """How many non-boundary locations carry a parent."""
+        has_class = self._has_column("dim_location", "location_class")
+        select_class = "location_class" if has_class else "NULL"
         rows = self.session.execute(text(
-            "SELECT admin_level, parent_location_id FROM dim_location "
-            "ORDER BY location_id")).fetchall()
+            "SELECT admin_level, "
+            f"       {select_class} AS location_class, parent_location_id "
+            "FROM dim_location ORDER BY location_id")).fetchall()
         placed = total = 0
-        for admin_level, parent_id in rows:
-            if admin_levels and str(admin_level or "") in admin_levels:
+        for admin_level, location_class, parent_id in rows:
+            declared = _text_class(location_class)
+            if declared is not None:
+                is_boundary = declared == "boundary"
+            else:
+                is_boundary = str(admin_level or "").startswith("admin")
+            if is_boundary:
                 continue
             total += 1
             if parent_id is not None:
@@ -4321,15 +4448,17 @@ class DataConsolidator:
     def normalize_location_classes(self, *, dry_run: bool = False,
                                    sample_limit: int = 10) -> Dict[str, Any]:
         """Split what a row is (location_class) from the tier containing it."""
-        # One writer of admin_level. The tier is read from the chain: A6b parents
-        # a place to the unit containing it, so the containing tier is that unit's
-        # tier. The legacy label is a class hint only, never a tier source.
+        # admin_level is this function's own output, so it is never read as class
+        # evidence for a row that already has a class: doing that made a second
+        # run reclassify every parented place as a boundary unit. Only origin,
+        # the declared class, the grid grammar and (no class at all) the legacy
+        # label decide; a declared boundary with a source origin is demoted.
         has_class = self._has_column("dim_location", "location_class")
         select_class = "location_class" if has_class else "NULL"
         rows = self.session.execute(text(
             "SELECT location_id, admin_level, "
             f"       {select_class} AS location_class, origin, "
-            "       parent_location_id, name, country_code "
+            "       parent_location_id, name, location_code, country_code "
             "FROM dim_location ORDER BY location_id")).fetchall()
         if not rows:
             return {"status": "no_data", "examined": 0, "rewritten": 0}
@@ -4338,36 +4467,49 @@ class DataConsolidator:
         class_of: Dict[int, str] = {}
         level_of: Dict[int, Optional[str]] = {}
         name_of: Dict[int, str] = {}
+        how: Counter = Counter()
 
         for (location_id, admin_level, location_class, origin, parent_id,
-             name, _country) in rows:
+             name, location_code, _country) in rows:
             key = int(location_id)
             parent_of[key] = None if parent_id is None else int(parent_id)
             name_of[key] = str(name or "")
             legacy = str(admin_level or "").strip().lower()
             declared = _text_class(location_class)
-            is_tier = bool(re.fullmatch(r"admin[0-3]", legacy))
+            is_boundary_origin = str(origin or "").strip().lower() == "boundary"
+            looks_grid = bool(GRID_NAME_RE.match(name_of[key])) or bool(
+                GRID_NAME_RE.match(str(location_code or "")))
 
-            if declared is not None:
-                resolved = declared
-            elif str(origin or "").strip().lower() == "boundary":
-                resolved = "boundary"
-            elif legacy == "country" or is_tier:
-                # The source declared a tier, so the row is that unit.
-                resolved = "boundary"
+            if is_boundary_origin:
+                resolved, why = "boundary", "origin"
+            elif looks_grid:
+                resolved, why = "grid", "pattern"
+            elif declared == "grid":
+                resolved, why = "grid", "declared"
+            elif declared == "occurrence":
+                resolved, why = "occurrence", "declared"
+            elif declared == "site":
+                resolved, why = "site", "declared"
+            elif declared == "boundary":
+                # The chain is the only producer of boundary units, and it marks
+                # its rows by origin. A source row claiming the class is a place.
+                resolved, why = "site", "demoted"
             elif legacy in ("grid", "cell", "pixel"):
-                resolved = "grid"
+                resolved, why = "grid", "label"
             elif legacy == "occurrence":
-                resolved = "occurrence"
+                resolved, why = "occurrence", "label"
+            elif legacy == "country" or re.fullmatch(r"admin[0-3]", legacy):
+                resolved, why = "boundary", "label"
             else:
-                resolved = "site"
+                resolved, why = "site", "default"
             class_of[key] = resolved
+            how[why] += 1
 
             if resolved != "boundary":
                 level_of[key] = None
             elif legacy == "country":
                 level_of[key] = "admin0"
-            elif is_tier:
+            elif re.fullmatch(r"admin[0-3]", legacy):
                 level_of[key] = legacy
             else:
                 level_of[key] = None
@@ -4392,7 +4534,7 @@ class DataConsolidator:
 
         updates: List[Dict[str, Any]] = []
         for (location_id, admin_level, location_class, _origin, _parent,
-             _name, _country) in rows:
+             _name, _code, _country) in rows:
             key = int(location_id)
             new_level, new_class = level_of.get(key), class_of.get(key)
             if (str(admin_level or "").strip().lower()
@@ -4427,6 +4569,7 @@ class DataConsolidator:
             "examined": len(rows), "rewritten": len(updates),
             "classes": dict(sorted(classes.items())),
             "levels": dict(sorted(levels.items())),
+            "decided_by": dict(sorted(how.items())),
             "no_tier": no_tier, "samples": [], "dry_run": bool(dry_run)}
         for row in updates[:max(0, int(sample_limit))]:
             report["samples"].append({
@@ -4435,9 +4578,16 @@ class DataConsolidator:
                 "class": row["location_class"], "level": row["admin_level"]})
 
         logger.info("  location classes: %d row(s) examined, %d rewritten; "
-                    "class %s; level %s", report["examined"], report["rewritten"],
+                    "class %s; level %s; decided by %s",
+                    report["examined"], report["rewritten"],
                     ", ".join(f"{k}={v}" for k, v in report["classes"].items()),
-                    ", ".join(f"{k}={v}" for k, v in report["levels"].items()))
+                    ", ".join(f"{k}={v}" for k, v in report["levels"].items()),
+                    ", ".join(f"{k}={v}" for k, v in report["decided_by"].items()))
+        if how.get("demoted"):
+            logger.warning(
+                "  %d row(s) declared location_class='boundary' with a source "
+                "origin and were demoted to 'site': the administrative chain is "
+                "the only producer of boundary units.", how["demoted"])
         if no_tier:
             logger.warning(
                 "  %d row(s) carry no tier because their parent chain reaches no "
@@ -4447,7 +4597,7 @@ class DataConsolidator:
             logger.info("    %s %r -> class=%s level=%s", sample["location_id"],
                         sample["name"], sample["class"], sample["level"])
         return report
-
+                
 
     def consolidate_all(self, gadm_gpkg: Optional[str] = None,
                         country_codes: Optional[List[str]] = None,

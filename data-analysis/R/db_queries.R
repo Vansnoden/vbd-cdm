@@ -3,193 +3,147 @@
 # All SQL lives here. Each function returns a tibble. Nothing in this file
 # knows about analysis.
 #
-# Location filters are built by .loc_clause(), which passes the ID vector as
-# one JSON parameter expanded server-side (json_each on SQLite,
-# jsonb_array_elements_text on PostgreSQL). No upper bound on ID count.
+# Two location columns, two questions:
 #
-# Administrative units and grid cells are resolved separately:
+#   location_class  what a row is: boundary, grid, site or occurrence
+#   admin_level     the tier that contains it: admin0..admin3, or NULL
 #
-#   resolve_location_ids()       -> administrative rows only
-#   resolve_grid_location_ids()  -> grid cells only
+# A grid cell is therefore location_class = 'grid' with admin_level = 'admin3'
+# when a ward contains it. Any query that asks admin_level for a class gets an
+# answer that is silently wrong, which is why neither column is compared to the
+# other's vocabulary anywhere in this file.
 #
-# A grid cell is a raster pixel with a name of "<lon>/<lat>" and no boundary
-# code, so it can never be matched by a name filter. Its parent_location_id is
-# assigned once, during Python consolidation
-# (DataConsolidator._assign_grid_parents), and the study area is then whichever
-# cells descend from the administrative units the config names. This file does
-# not compute proximity: if a cell has no parent it is unreachable, and that is
-# reported rather than worked around.
+# Scope resolution is one downward walk:
+#
+#   resolve_location_ids()       the boundary units, sites and occurrences
+#   resolve_grid_location_ids()  the grid cells
+#
+# Both share .resolve_scope(), so the two can never disagree about what is in
+# the study area. parent_location_id means "contained by": A9b parents a place
+# to the unit that holds it, so a walk from a county reaches its wards, the
+# sites inside those wards, and the grid cells over them.
 
 # ---------------------------------------------------------------------------
 # Location resolution
 # ---------------------------------------------------------------------------
 
-#' Resolve administrative location IDs from country and location-name filters.
+# A row is a raster pixel. Excluded from fact-oriented scope, selected by
+# resolve_grid_location_ids().
+.NOT_GRID <- "COALESCE(l.location_class, '') <> 'grid'"
+
+.GRID_ONLY <- "COALESCE(l.location_class, '') = 'grid'"
+
+#' Resolve the study-area locations a fact row can point at.
 #'
-#' Grid cells are excluded: a substring filter like "Siaya" would otherwise
-#' match hundreds of environment pixels, and no vector, case or resistance row
-#' ever points at one.
-#'
-#' With `descendants = TRUE` (default) each matched location is expanded to its
-#' full subtree, so `locations = ["Siaya"]` returns the county, its sub-counties
-#' and their wards. The walk uses UNION, so a cyclic parent chain cannot loop.
+#' Returns boundary units, sites and occurrences. Grid cells are excluded: no
+#' vector, case or resistance row ever points at one, and a substring filter
+#' like "Siaya" would otherwise drag in every pixel whose containing unit is
+#' Siaya.
 #'
 #' @param countries   ISO alpha-2 codes, or NULL.
 #' @param locations   Location names, matched exactly or as substrings, or NULL.
+#' @param admin_level Tier to match names at: admin0..admin3, or NULL for any.
 #' @param db_path     Optional SQLite path.
 #' @param db_url      Optional full connection URL.
-#' @param descendants Expand matched locations to their subtree. Default TRUE.
-#' @return Tibble with location_id, name, country_code, admin_level.
+#' @param descendants Expand each matched unit to its subtree. Default TRUE.
+#' @return Tibble: location_id, name, country_code, admin_level,
+#'   location_class.
 #' @export
 resolve_location_ids <- function(countries = NULL, locations = NULL,
-                                 db_path = NULL, db_url = NULL,
-                                 descendants = TRUE) {
-  countries <- normalize_all_list(countries)
-  if (!is.null(countries)) countries <- toupper(countries)
-  locations <- normalize_all_list(locations)
+                                 admin_level = NULL, db_path = NULL,
+                                 db_url = NULL, descendants = TRUE) {
+  scope <- .resolve_scope(countries, locations, admin_level, db_path, db_url,
+                          descendants = descendants)
   
-  base <- .loc_rows(
-    countries    = countries,
-    locations    = locations,
-    db_path      = db_path,
-    db_url       = db_url,
-    admin_filter = "COALESCE(admin_level, '') <> 'grid'"
-  )
+  out <- scope[scope$location_class != "grid", , drop = FALSE]
   
-  if (nrow(base) == 0) {
+  if (nrow(out) == 0) {
     cli::cli_abort(c(
-      "No locations matched the configured filter.",
-      "i" = paste0("countries = ", .fmt_vals(countries)),
-      "i" = paste0("locations = ", .fmt_vals(locations)),
-      "i" = paste0(
-        "Check: SELECT name, admin_level, country_code FROM dim_location ",
-        "WHERE COALESCE(admin_level,'') <> 'grid' LIMIT 30;"
-      )
-    ))
-  }
-  
-  if (!descendants) {
-    .warn_many(base)
-    return(base[order(base$name), , drop = FALSE])
-  }
-  
-  out <- .expand_subtree(
-    seed         = base,
-    db_path      = db_path,
-    db_url       = db_url,
-    backend      = cdm_backend(db_path, db_url),
-    admin_filter = "COALESCE(l.admin_level, '') <> 'grid'"
-  )
-  
-  if (nrow(out) > 20) {
-    cli::cli_warn(c(
-      paste0("Location filter expanded to ", nrow(out), " rows in dim_location."),
-      "i" = paste0(nrow(base), " matched by name; ",
-                   nrow(out) - nrow(base), " added as descendants."),
-      "i" = "If this is unexpected, narrow `locations` or `countries` in config.yml."
+      "No administrative location matched the configured filter.",
+      "i" = paste0("countries = ", .fmt_vals(normalize_all_list(countries))),
+      "i" = paste0("locations = ", .fmt_vals(normalize_all_list(locations))),
+      "i" = paste0("admin_level = ", admin_level %||% "(any)"),
+      "i" = paste0("The subtree holds ", nrow(scope), " row(s), all of class ",
+                   "'grid'."),
+      "i" = paste0("Check: SELECT admin_level, location_class, COUNT(*) ",
+                   "FROM dim_location GROUP BY 1, 2;")
     ))
   }
   out
 }
 
-#' Resolve grid-cell location IDs for the environment query.
+#' Resolve the grid cells under the study area.
 #'
-#' Walks `parent_location_id` downward from the study's administrative units and
-#' keeps the rows with `admin_level = 'grid'`. Nothing else: a grid cell's parent
-#' is assigned once during Python consolidation, and a cell that has none cannot
-#' belong to a study area by any definition this side is entitled to invent.
-#'
-#' Fails with a diagnosis rather than an empty tibble, because the three causes
-#' of zero rows need three different fixes.
+#' The environment query's location set. A grid cell belongs to the study area
+#' when its parent chain reaches a unit the config names, and by no other
+#' definition: proximity is not recomputed here, so a cell that Python
+#' consolidation left unparented is reported rather than guessed at.
 #'
 #' @inheritParams resolve_location_ids
-#' @return Tibble with location_id, name, country_code, admin_level.
+#' @return Tibble: location_id, name, country_code, admin_level,
+#'   location_class.
 #' @export
 resolve_grid_location_ids <- function(countries = NULL, locations = NULL,
-                                      db_path = NULL, db_url = NULL) {
-  countries <- normalize_all_list(countries)
-  if (!is.null(countries)) countries <- toupper(countries)
-  locations <- normalize_all_list(locations)
-  backend   <- cdm_backend(db_path, db_url)
+                                      admin_level = NULL, db_path = NULL,
+                                      db_url = NULL) {
+  scope <- .resolve_scope(countries, locations, admin_level, db_path, db_url,
+                          descendants = TRUE)
   
-  roots <- .loc_rows(
-    countries    = countries,
-    locations    = locations,
-    db_path      = db_path,
-    db_url       = db_url,
-    admin_filter = "COALESCE(admin_level, '') <> 'grid'"
-  )
-  
-  if (nrow(roots) == 0) {
-    cli::cli_abort(c(
-      "No administrative locations matched the configured filter.",
-      "i" = paste0("countries = ", .fmt_vals(countries)),
-      "i" = paste0("locations = ", .fmt_vals(locations)),
-      "i" = paste0(
-        "Check: SELECT name, admin_level, country_code FROM dim_location ",
-        "WHERE COALESCE(admin_level,'') <> 'grid' LIMIT 30;"
-      )
-    ))
-  }
-  
-  admin <- .expand_subtree(
-    seed         = roots,
-    db_path      = db_path,
-    db_url       = db_url,
-    backend      = backend,
-    admin_filter = "COALESCE(l.admin_level, '') <> 'grid'"
-  )
-  
-  grid <- .grid_descendants(as.integer(admin$location_id), db_path, db_url, backend)
+  grid <- scope[scope$location_class == "grid", , drop = FALSE]
   
   if (nrow(grid) > 0) {
     cli::cli_inform(c(
-      "v" = paste0("Grid cells under the study area: ", nrow(grid), " cell(s), ",
-                   "reached through parent_location_id."),
-      "i" = paste0(nrow(admin), " administrative unit(s) in scope.")
+      "v" = paste0("Study area: ", nrow(scope) - nrow(grid), " location row(s) ",
+                   "and ", nrow(grid), " grid cell(s), reached through ",
+                   "parent_location_id.")
     ))
     return(grid)
   }
   
-  n_grid <- cdm_query(
-    "SELECT COUNT(*) AS n FROM dim_location
-      WHERE COALESCE(admin_level, '') = 'grid'",
-    db_path = db_path, db_url = db_url)$n[[1]]
-  
-  n_orphan <- cdm_query(
-    "SELECT COUNT(*) AS n FROM dim_location
-      WHERE COALESCE(admin_level, '') = 'grid' AND parent_location_id IS NULL",
-    db_path = db_path, db_url = db_url)$n[[1]]
+  n_grid <- .scalar_count(
+    "SELECT COUNT(*) AS n FROM dim_location l WHERE location_class = 'grid'",
+    db_path, db_url)
+  n_orphan <- .scalar_count(
+    paste0("SELECT COUNT(*) AS n FROM dim_location l ",
+           "WHERE location_class = 'grid' AND parent_location_id IS NULL"),
+    db_path, db_url)
+  n_unrooted <- .scalar_count(paste0(
+    "SELECT COUNT(*) AS n FROM dim_location l WHERE location_class = 'grid' ",
+    "AND l.parent_location_id IS NOT NULL AND NOT EXISTS (",
+    "  SELECT 1 FROM dim_location p WHERE p.location_id = l.parent_location_id)"),
+    db_path, db_url)
   
   cause <- if (n_grid == 0) {
     paste0(
-      "dim_location holds no admin_level = 'grid' rows. The MAP and ERA5 ",
-      "sources have not been ingested, so there is no environment grid to read."
+      "dim_location holds no location_class = 'grid' row. MAP and ERA5 have ",
+      "not been ingested, or the class pass mislabelled them: run ",
+      "`SELECT location_class, COUNT(*) FROM dim_location GROUP BY 1;`."
     )
   } else if (n_orphan > 0) {
     paste0(
       n_orphan, " of ", n_grid, " grid cell(s) have parent_location_id = NULL. ",
-      "A grid cell is placed by the Python consolidation step ",
-      "(DataConsolidator._assign_grid_parents), which assigns each cell to its ",
-      "administrative unit. Re-run consolidation with the ingest skipped: ",
-      "`python main.py --skip-ingest`."
+      "Python consolidation assigns that parent ",
+      "(DataConsolidator._assign_grid_parents); re-run it with the ingest ",
+      "skipped: `python main.py --skip-ingest`."
+    )
+  } else if (n_unrooted > 0) {
+    paste0(
+      n_unrooted, " grid cell(s) name a parent that does not exist. Run ",
+      "`python scripts/evaluate.py check` and read C12."
     )
   } else {
     paste0(
-      "All ", n_grid, " grid cell(s) are parented, but none of their ancestors ",
-      "is in the study area. Widen `locations` or `countries` in config.yml, or ",
-      "check that the cells fall under the named administrative units: ",
-      "SELECT p.name AS parent, COUNT(*) FROM dim_location g ",
+      "All ", n_grid, " grid cell(s) are parented, but none descends from the ",
+      "units this config names. Widen `study_area`, or inspect the parents: ",
+      "SELECT p.admin_level, p.name, COUNT(*) FROM dim_location g ",
       "JOIN dim_location p ON g.parent_location_id = p.location_id ",
-      "WHERE g.admin_level = 'grid' GROUP BY p.name ORDER BY 2 DESC LIMIT 20;"
+      "WHERE g.location_class = 'grid' GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 20;"
     )
   }
   
   cli::cli_abort(c(
     "No grid cells found under the study area.",
-    "i" = paste0("countries = ", .fmt_vals(countries)),
-    "i" = paste0("locations = ", .fmt_vals(locations)),
-    "i" = paste0(nrow(admin), " administrative unit(s) in scope."),
+    "i" = paste0(nrow(scope), " location row(s) are in scope."),
     "x" = cause
   ))
 }
@@ -207,13 +161,22 @@ resolve_grid_location_ids <- function(countries = NULL, locations = NULL,
   paste0("(", paste(sprintf('"%s"', x), collapse = ", "), ")")
 }
 
-#' Warn when a filter matched more rows than a name filter should.
+#' One COUNT(*) as an integer, or 0 when the query cannot run.
+#' @noRd
+.scalar_count <- function(sql, db_path, db_url) {
+  out <- tryCatch(cdm_query(sql, db_path = db_path, db_url = db_url),
+                  error = function(e) NULL)
+  if (is.null(out) || nrow(out) == 0) return(0L)
+  as.integer(out$n[[1]])
+}
+
+#' Warn when a name filter matched more units than it should.
 #' @noRd
 .warn_many <- function(df, limit = 20L) {
   if (nrow(df) > limit) {
     cli::cli_warn(c(
-      paste0("Location filter matched ", nrow(df), " rows in dim_location."),
-      "i" = "If this is unexpected, narrow `locations` or `countries` in config.yml."
+      paste0("The name filter matched ", nrow(df), " boundary unit(s)."),
+      "i" = "Set `study_area.admin_level` to pin the match to one tier."
     ))
   }
   invisible(df)
@@ -230,36 +193,47 @@ resolve_grid_location_ids <- function(countries = NULL, locations = NULL,
   )
 }
 
-#' Base selection of dim_location rows matching the filters.
+#' The boundary units matching the filters. Seeds for the subtree walk.
 #' @noRd
-.loc_rows <- function(countries, locations, db_path, db_url, admin_filter) {
-  where  <- c(admin_filter)
+.loc_rows <- function(countries, locations, admin_level, db_path, db_url) {
+  where  <- c("COALESCE(l.location_class, '') = 'boundary'")
   params <- list()
   
   if (length(countries) > 0) {
-    where  <- c(where, glue::glue("country_code IN ({.placeholders(length(countries))})"))
+    where  <- c(where, glue::glue("l.country_code IN ({.placeholders(length(countries))})"))
     params <- c(params, as.list(countries))
+  }
+  
+  if (!is.null(admin_level)) {
+    where  <- c(where, "l.admin_level = ?")
+    params <- c(params, list(admin_level))
   }
   
   if (length(locations) > 0) {
     parts <- character()
     for (loc in locations) {
-      parts  <- c(parts, "(name = ? OR name LIKE ?)")
+      parts  <- c(parts, "(l.name = ? OR l.name LIKE ?)")
       params <- c(params, list(loc, paste0("%", loc, "%")))
     }
     where <- c(where, paste0("(", paste(parts, collapse = " OR "), ")"))
   }
   
   sql <- paste0(
-    "SELECT location_id, name, country_code, admin_level FROM dim_location WHERE ",
-    paste(where, collapse = " AND ")
+    "SELECT l.location_id, l.name, l.country_code, l.admin_level, ",
+    "       COALESCE(l.location_class, 'boundary') AS location_class ",
+    "FROM dim_location l WHERE ",
+    paste(where, collapse = " AND "),
+    " ORDER BY l.admin_level, l.name"
   )
   cdm_query(sql, params, db_path = db_path, db_url = db_url)
 }
 
-#' Expand a set of locations to everything reachable down the parent chain.
+#' Everything reachable downward from the matched units.
+#'
+#' One walk, unfiltered by class, so both public resolvers slice the same set
+#' and cannot disagree. UNION makes a cyclic parent chain terminate.
 #' @noRd
-.expand_subtree <- function(seed, db_path, db_url, backend, admin_filter) {
+.expand_subtree <- function(seed, db_path, db_url, backend) {
   if (nrow(seed) == 0) return(seed)
   
   json <- jsonlite::toJSON(as.integer(seed$location_id), auto_unbox = FALSE)
@@ -268,45 +242,69 @@ resolve_grid_location_ids <- function(countries = NULL, locations = NULL,
         SELECT location_id FROM dim_location
         WHERE location_id IN ({.json_expand_sql(backend)})
         UNION
-        SELECT l.location_id
-        FROM dim_location l
-        JOIN subtree s ON l.parent_location_id = s.location_id
-        WHERE {admin_filter}
+        SELECT c.location_id
+        FROM dim_location c
+        JOIN subtree s ON c.parent_location_id = s.location_id
     )
-    SELECT DISTINCT l.location_id, l.name, l.country_code, l.admin_level
+    SELECT DISTINCT l.location_id, l.name, l.country_code, l.admin_level,
+           COALESCE(l.location_class, 'boundary') AS location_class
     FROM dim_location l
     JOIN subtree s ON l.location_id = s.location_id
-    ORDER BY l.admin_level, l.name
+    ORDER BY location_class, l.admin_level, l.name
   ")
   cdm_query(sql, list(json), db_path = db_path, db_url = db_url)
 }
 
-#' Grid cells reachable down the parent chain from the given roots.
+#' The full study-area row set, before splitting by class.
 #' @noRd
-.grid_descendants <- function(study_ids, db_path, db_url, backend) {
-  empty <- tibble::tibble(
-    location_id = integer(), name = character(),
-    country_code = character(), admin_level = character()
-  )
-  if (length(study_ids) == 0) return(empty)
+.resolve_scope <- function(countries, locations, admin_level, db_path,
+                           db_url, descendants = TRUE) {
+  countries <- normalize_all_list(countries)
+  if (!is.null(countries)) countries <- toupper(countries)
+  locations   <- normalize_all_list(locations)
+  admin_level <- normalize_admin_level(admin_level)
+  backend     <- cdm_backend(db_path, db_url)
   
-  json <- jsonlite::toJSON(as.integer(study_ids), auto_unbox = FALSE)
-  sql  <- glue::glue("
-    WITH RECURSIVE subtree(location_id) AS (
-        SELECT location_id FROM dim_location
-        WHERE location_id IN ({.json_expand_sql(backend)})
-        UNION
-        SELECT l.location_id
-        FROM dim_location l
-        JOIN subtree s ON l.parent_location_id = s.location_id
-    )
-    SELECT DISTINCT l.location_id, l.name, l.country_code, l.admin_level
-    FROM dim_location l
-    JOIN subtree s ON l.location_id = s.location_id
-    WHERE l.admin_level = 'grid'
-    ORDER BY l.name
-  ")
-  cdm_query(sql, list(json), db_path = db_path, db_url = db_url)
+  seed <- .loc_rows(countries, locations, admin_level, db_path, db_url)
+  
+  if (nrow(seed) == 0) {
+    tiers <- tryCatch(
+      cdm_query(paste0(
+        "SELECT admin_level, COUNT(*) AS n FROM dim_location ",
+        "WHERE COALESCE(location_class, '') = 'boundary' ",
+        "GROUP BY admin_level ORDER BY admin_level"),
+        db_path = db_path, db_url = db_url),
+      error = function(e) NULL)
+    
+    present <- if (is.null(tiers) || nrow(tiers) == 0) "(unreadable)"
+    else paste0(tiers$admin_level, "=", tiers$n, collapse = ", ")
+    
+    cli::cli_abort(c(
+      "No boundary unit matched the configured filter.",
+      "i" = paste0("countries = ", .fmt_vals(countries)),
+      "i" = paste0("locations = ", .fmt_vals(locations)),
+      "i" = paste0("admin_level = ", admin_level %||% "(any)"),
+      "x" = paste0("Boundary units present: ", present),
+      "i" = paste0("A name is matched against dim_location.name exactly or as a ",
+                   "substring. List the candidates: SELECT name, admin_level, ",
+                   "country_code FROM dim_location ",
+                   "WHERE location_class = 'boundary' ORDER BY name LIMIT 30;")
+    ))
+  }
+  
+  .warn_many(seed)
+  
+  if (!descendants) {
+    return(seed[order(seed$name), , drop = FALSE])
+  }
+  
+  out <- .expand_subtree(seed, db_path, db_url, backend)
+  
+  cli::cli_inform(c(
+    "i" = paste0(nrow(seed), " boundary unit(s) matched; ",
+                 nrow(out) - nrow(seed), " descendant row(s) added.")
+  ))
+  out
 }
 
 #' Build a location-filter SQL fragment.
